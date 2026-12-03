@@ -1,4 +1,4 @@
-go 1.24.2
+go 1.25.0
 
 use (
 	.
@@ -8,4 +8,6 @@ use (
 
 replace github.com/gosuda/x402-facilitator v0.0.5 => ./
 
-replace github.com/gosuda/x402-facilitator/scheme/evm v0.0.1 => ./scheme/evm
+replace github.com/gosuda/x402-facilitator v0.0.6-0.20261114131219-7c523e6478da => ./
+
+replace github.com/gosuda/x402-facilitator/scheme/evm v0.0.0-20261114131219-7c523e6478da => ./scheme/evm
