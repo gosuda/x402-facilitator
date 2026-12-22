@@ -33,6 +33,14 @@ func NewSuiFacilitator(network string, url string, privateKeyHex string) (*SuiFa
 }
 
 func NewSuiFacilitatorWithOptions(network string, url string, privateKeyHex string, opts SuiFacilitatorOptions) (*SuiFacilitator, error) {
+	return newSuiFacilitator(network, []string{url}, privateKeyHex, opts)
+}
+
+func NewSuiFacilitatorWithEndpoints(network string, endpoints []string, privateKeyHex string, opts SuiFacilitatorOptions) (*SuiFacilitator, error) {
+	return newSuiFacilitator(network, endpoints, privateKeyHex, opts)
+}
+
+func newSuiFacilitator(network string, endpoints []string, privateKeyHex string, opts SuiFacilitatorOptions) (*SuiFacilitator, error) {
 	if !strings.HasPrefix(network, "sui:") {
 		return nil, fmt.Errorf("unsupported Sui network %q", network)
 	}
@@ -40,7 +48,9 @@ func NewSuiFacilitatorWithOptions(network string, url string, privateKeyHex stri
 	if networkInfo == nil {
 		return nil, fmt.Errorf("unsupported Sui network %q", network)
 	}
-	client := suischeme.NewClientWithEndpoints(url, networkInfo.DefaultURLs)
+	candidates := append([]string(nil), endpoints...)
+	candidates = append(candidates, networkInfo.DefaultURLs...)
+	client := suischeme.NewClientWithEndpoints("", candidates)
 
 	assets := suischeme.GetGaslessStablecoinTypes(network)
 	if opts.GaslessStablecoinTypes != nil {
