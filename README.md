@@ -2,6 +2,85 @@
 
 **x402-facilitator** is a Go-based middleware that settles on-chain payments authorized via the [x402 protocol](https://x402.dev).
 
+## Protect an HTTP handler
+
+The gate is plain `net/http` composition: construct it with `New`, then mount it with `Wrap` on any ordinary `http.NewServeMux()`. Import only the facilitator for your chain or the remote client. The `facilitatorPrivateKeyHex` and `payTo` values shown below are loaded by the application from its own configuration or secret management.
+
+```go
+import (
+	"net/http"
+
+	"github.com/gosuda/x402-facilitator/api/client"
+	x402http "github.com/gosuda/x402-facilitator/resource/http"
+	suifacilitator "github.com/gosuda/x402-facilitator/scheme/sui/facilitator"
+	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
+	suischeme "github.com/gosuda/x402-facilitator/scheme/sui"
+	"github.com/gosuda/x402-facilitator/types"
+)
+
+requirements := types.PaymentRequirements{
+	Scheme:  string(types.Exact),
+	Network: "sui:testnet",
+	Asset:   suischeme.TestnetUSDCType,
+	Amount:  "10000",
+	PayTo:   payTo,
+}
+
+fac, err := suifacilitator.NewSuiFacilitator("sui:testnet", "https://fullnode.testnet.sui.io:443", facilitatorPrivateKeyHex)
+if err != nil {
+	return err
+}
+defer fac.Close()
+
+gate, err := x402http.New(x402http.Config{
+	Requirements: requirements,
+	Facilitator: fac,
+	Resource: &types.ResourceInfo{URL: "https://your.example/paid"},
+})
+if err != nil {
+	return err
+}
+
+mux := http.NewServeMux()
+mux.Handle("/paid", gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	settlement, _ := x402http.SettlementFrom(r.Context())
+	w.Write([]byte("paid: " + settlement.Transaction))
+})))
+
+// Optional, for the Sui prepare flow: mount the prepare handler and the
+// browser client independently of the gate.
+prepareHandler, err := suihttp.NewPrepareHandler(suihttp.Config{
+	Requirements: requirements,
+	ResourcePath: "/paid",
+	Endpoints: []string{"https://fullnode.testnet.sui.io:443"},
+})
+if err != nil {
+	return err
+}
+mux.Handle("/x402/prepare", prepareHandler)
+mux.Handle("/x402/client.js", suihttp.ClientHandler())
+```
+
+As a remote alternative, use `client.NewClient("https://facilitator.example")` from `api/client` (`github.com/gosuda/x402-facilitator/api/client`) and pass it directly as `Facilitator: remote` to the same `x402http.New` call, with no adapter:
+
+```go
+remote, err := client.NewClient("https://facilitator.example")
+if err != nil {
+	return err
+}
+
+gate, err := x402http.New(x402http.Config{
+	Requirements: requirements,
+	Facilitator: remote,
+	Resource: &types.ResourceInfo{URL: "https://your.example/paid"},
+})
+if err != nil {
+	return err
+}
+```
+
+The optional EVM module is separate: its facilitator lives in `scheme/evm/facilitator` in its own module with a separate `go.mod`, and that is the import that pulls go-ethereum. Root-module Sui and remote consumers pull no EVM dependencies. Consumers import only the facilitator for their chain and compose it explicitly, with no root factory or registry.
+
 ## Prerequisites
 - Golang 1.24 or later
 - Docker
