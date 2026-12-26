@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"sync"
 	"time"
 
+	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind/v2"
 	"github.com/ethereum/go-ethereum/common"
+	ethTypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/gosuda/x402-facilitator/scheme/evm"
@@ -34,6 +37,13 @@ type EVMFacilitator struct {
 }
 
 const eip3009DeadlineBuffer int64 = 6
+
+const (
+	defaultEVMReceiptTimeout      = 120 * time.Second
+	defaultEVMReceiptPollInterval = time.Second
+)
+
+const errTransactionPending = "transaction_pending"
 
 func NewEVMFacilitator(network string, url string, privateKeyHex string) (*EVMFacilitator, error) {
 	if network == "" && url == "" {
@@ -322,6 +332,79 @@ func evmSettleResponseFromInvalid(invalid *types.PaymentVerifyResponse, network 
 	}
 }
 
+func evmPendingSettleResponse(ctx context.Context, transaction string, payer string, network types.Network, timeout time.Duration, lastErr error) *types.PaymentSettleResponse {
+	message := fmt.Sprintf("transaction %s was not mined within %s", transaction, timeout)
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		message = fmt.Sprintf("transaction %s confirmation cancelled: %v", transaction, ctx.Err())
+	case lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) && !errors.Is(lastErr, context.Canceled):
+		message = fmt.Sprintf("failed to fetch transaction receipt for %s: %v", transaction, lastErr)
+	}
+	return &types.PaymentSettleResponse{
+		Success:      false,
+		ErrorReason:  errTransactionPending,
+		ErrorMessage: message,
+		Payer:        payer,
+		Transaction:  transaction,
+		Network:      network,
+	}
+}
+
+func (t *EVMFacilitator) evmSettlementResponse(ctx context.Context, client *ethclient.Client, txHash common.Hash, payer string, network types.Network) *types.PaymentSettleResponse {
+	transaction := txHash.Hex()
+	timeout := defaultEVMReceiptTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var lastErr error
+	for {
+		if waitCtx.Err() != nil {
+			return evmPendingSettleResponse(ctx, transaction, payer, network, timeout, lastErr)
+		}
+		receipt, err := client.TransactionReceipt(waitCtx, txHash)
+		if waitCtx.Err() != nil {
+			return evmPendingSettleResponse(ctx, transaction, payer, network, timeout, lastErr)
+		}
+		if err == nil && receipt != nil {
+			if receipt.TxHash != txHash {
+				lastErr = fmt.Errorf("receipt transaction hash %s does not match queried transaction %s", receipt.TxHash.Hex(), transaction)
+			} else if receipt.BlockNumber == nil || receipt.BlockHash == (common.Hash{}) {
+				lastErr = fmt.Errorf("receipt for transaction %s has no mined block metadata", transaction)
+			} else if receipt.Status == ethTypes.ReceiptStatusSuccessful {
+				return &types.PaymentSettleResponse{
+					Success:     true,
+					Payer:       payer,
+					Transaction: transaction,
+					Network:     network,
+				}
+			} else if receipt.Status == ethTypes.ReceiptStatusFailed {
+				return &types.PaymentSettleResponse{
+					Success:      false,
+					ErrorReason:  types.ErrTransactionFailed.Error(),
+					ErrorMessage: fmt.Sprintf("transaction %s reverted", transaction),
+					Payer:        payer,
+					Transaction:  transaction,
+					Network:      network,
+				}
+			} else {
+				lastErr = fmt.Errorf("unknown receipt status %d for transaction %s", receipt.Status, transaction)
+			}
+		} else if err != nil && !errors.Is(err, ethereum.NotFound) {
+			lastErr = err
+		} else if receipt == nil {
+			lastErr = nil
+		}
+		select {
+		case <-waitCtx.Done():
+		case <-time.After(defaultEVMReceiptPollInterval):
+		}
+	}
+}
+
 func (t *EVMFacilitator) Supported() *types.SupportedResponse {
 	return &types.SupportedResponse{
 		Kinds: []types.SupportedKind{{
@@ -585,12 +668,7 @@ func (t *EVMFacilitator) settleEIP3009(ctx context.Context, payload *types.Payme
 		}, nil
 	}
 
-	return &types.PaymentSettleResponse{
-		Success:     true,
-		Payer:       payer,
-		Transaction: tx.Hash().Hex(),
-		Network:     network,
-	}, nil
+	return t.evmSettlementResponse(ctx, client, tx.Hash(), payer, network), nil
 }
 
 // Permit2 verification steps:
@@ -885,10 +963,5 @@ func (t *EVMFacilitator) settlePermit2(ctx context.Context, payload *types.Payme
 		}, nil
 	}
 
-	return &types.PaymentSettleResponse{
-		Success:     true,
-		Payer:       payer,
-		Transaction: tx.Hash().Hex(),
-		Network:     network,
-	}, nil
+	return t.evmSettlementResponse(ctx, client, tx.Hash(), payer, network), nil
 }
