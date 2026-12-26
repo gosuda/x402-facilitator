@@ -49,12 +49,35 @@ func run() {
 		log.Fatal().Err(err).Msg("Failed to init facilitator, shutting down...")
 	}
 
-	api := api.NewServer(paymentFacilitator)
+	requestTimeout := api.DefaultRequestTimeout
+	if config.RequestTimeoutSeconds != nil {
+		requestTimeout = time.Duration(*config.RequestTimeoutSeconds) * time.Second
+	}
+
+	var maxRequestBodyBytes int64
+	if config.MaxRequestBodyBytes != nil {
+		maxRequestBodyBytes = *config.MaxRequestBodyBytes
+	}
+	var maxConcurrentRequests int
+	if config.MaxConcurrentRequests != nil {
+		maxConcurrentRequests = *config.MaxConcurrentRequests
+	}
+
+	handler := api.NewServer(
+		paymentFacilitator,
+		api.WithMaxRequestBodyBytes(maxRequestBodyBytes),
+		api.WithMaxConcurrentRequests(maxConcurrentRequests),
+		api.WithRequestTimeout(requestTimeout),
+	)
 
 	// Initialize Server
 	server := &http.Server{
-		Addr:    fmt.Sprintf(":%d", config.Port),
-		Handler: api,
+		Addr:              fmt.Sprintf(":%d", config.Port),
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      requestTimeout + writeGrace,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {

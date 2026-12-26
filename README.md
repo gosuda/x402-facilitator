@@ -296,7 +296,29 @@ url = "https://sepolia.base.org"
 # Leave empty in the repo; inject via your deployment's secret
 # management.
 privateKey = ""
+
+# Optional operational limits (defaults shown; uncomment to override).
+# Maximum request body size in bytes for /verify and /settle (default: 1048576).
+#maxRequestBodyBytes = 1048576
+# Maximum number of concurrent /verify and /settle requests (default: 8).
+#maxConcurrentRequests = 8
+# Request timeout in seconds, passed as the backend context (default: 30).
+#requestTimeoutSeconds = 30
 ```
+
+##### Operational limits and exposure
+
+The executable binds all interfaces on the configured port. Do not publish
+it directly; run it behind a reverse proxy on a private network.
+
+| Limit | Default | Behavior |
+|---|---|---|
+| Request body size (`maxRequestBodyBytes`) | `1048576` bytes | Streamed pre-decode on `/verify` and `/settle`; over limit returns `413` (no backend call over limit). |
+| Concurrency (`maxConcurrentRequests`) | `8` concurrent requests | `/verify` and `/settle` use a shared pool; admitted before body reads; when full returns `503` with `Retry-After: 1` (retryable); released on success, error, timeout, and panic. |
+| Request timeout (`requestTimeoutSeconds`) | `30s` | Timeout passed as backend context; on expiry returns `504`. |
+| HTTP server deadlines | Header 10s, read 30s, idle 120s, write requestTimeout+45s (75s default) | — |
+
+Set the proxy body limit equal to `maxRequestBodyBytes` and proxy timeouts exceeding `requestTimeout+45s` (over 75s at defaults).
 
 #### 3. Api Specification
 After starting the service, open your browser to:
