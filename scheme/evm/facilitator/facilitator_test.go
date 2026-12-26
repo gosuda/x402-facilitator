@@ -286,7 +286,8 @@ func testEIP3009PayloadWithMutation(t *testing.T, to string, amount string, muta
 type evmRPCFixture struct {
 	sent                   atomic.Int32
 	receipts               atomic.Int32
-	broadcastHash          atomic.Value
+	calls                  atomic.Int32
+	broadcast              atomic.Pointer[ethTypes.Transaction]
 	queriedTxHash          atomic.Value
 	pendingReceipts        int32
 	rpcErrorReceipts       int32
@@ -308,6 +309,7 @@ func (f *evmRPCFixture) handler(t *testing.T) http.HandlerFunc {
 			Method string            `json:"method"`
 			Params []json.RawMessage `json:"params"`
 		}
+		f.calls.Add(1)
 		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
 			t.Errorf("decode RPC request: %v", err)
 			return
@@ -324,7 +326,7 @@ func (f *evmRPCFixture) handler(t *testing.T) http.HandlerFunc {
 				}
 			}
 			f.queriedTxHash.Store(queriedTxHash.Hex())
-			if queriedTxHash.Hex() != f.broadcastHash.Load() {
+			if submitted := f.broadcast.Load(); submitted == nil || queriedTxHash != submitted.Hash() {
 				t.Error("queried a different transaction than was submitted")
 			}
 			n := f.receipts.Add(1)
@@ -407,7 +409,7 @@ func (f *evmRPCFixture) handler(t *testing.T) http.HandlerFunc {
 				return
 			}
 			result = tx.Hash().Hex()
-			f.broadcastHash.Store(result)
+			f.broadcast.Store(&tx)
 			f.sent.Add(1)
 		default:
 			t.Errorf("unexpected RPC method: %s", call.Method)

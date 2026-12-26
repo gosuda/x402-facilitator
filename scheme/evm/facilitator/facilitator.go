@@ -671,166 +671,82 @@ func (t *EVMFacilitator) settleEIP3009(ctx context.Context, payload *types.Payme
 	return t.evmSettlementResponse(ctx, client, tx.Hash(), payer, network), nil
 }
 
-// Permit2 verification steps:
-//   - ✅ verify payload format
-//   - ✅ verify scheme matches
-//   - ✅ verify network matches
-//   - ✅ verify chain ID matches
-//   - ✅ verify spender is x402ExactPermit2Proxy
-//   - ✅ verify witness.to matches payTo
-//   - ✅ verify deadline not expired (with 6-second buffer)
-//   - ✅ verify validAfter not in the future
-//   - ✅ verify amount matches requirement
-//   - ✅ verify token matches requirement asset
-//   - ✅ verify EIP-712 signature
-//   - ✅ verify client has enough balance
-func (t *EVMFacilitator) verifyPermit2(ctx context.Context, payload *types.PaymentPayload, req *types.PaymentRequirements, raw []byte, client *ethclient.Client) (*types.PaymentVerifyResponse, error) {
-	// Step 1: Parse Permit2 payload
-	var permit2Payload evm.Permit2Payload
-	if err := json.Unmarshal(raw, &permit2Payload); err != nil {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrInvalidPayloadFormat.Error(),
-		}, nil
-	}
-	auth := permit2Payload.Permit2Authorization
-	if auth == nil || auth.Nonce == nil || auth.Deadline == nil ||
-		auth.Permitted.Amount == nil || auth.Witness.ValidAfter == nil {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrInvalidPayloadFormat.Error(),
-		}, nil
-	}
+type permit2Payment struct {
+	auth      *evm.Permit2Authorization
+	signature []byte
+}
 
-	// Step 2: Scheme verification (scheme lives inside payload.Accepted in v2).
-	if payload.Accepted.Scheme != string(t.scheme) || req.Scheme != string(t.scheme) {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrIncompatibleScheme.Error(),
-			Payer:         auth.From.String(),
-		}, nil
-	}
-
-	// Step 3: Network verification
-	if payload.Accepted.Network != t.network {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrNetworkMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
-	}
-	chainID := evm.GetChainID(payload.Accepted.Network)
-	if chainID == nil {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrInvalidNetwork.Error(),
-			Payer:         auth.From.String(),
-		}, nil
-	}
-	if chainID.Cmp(t.networkID) != 0 {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrNetworkIDMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
-	}
-
-	// Step 4: Verify spender is x402ExactPermit2Proxy
+func permit2TermsMismatch(auth *evm.Permit2Authorization, req *types.PaymentRequirements) error {
 	if auth.Spender != evm.X402ExactPermit2ProxyAddress {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2InvalidSpender.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+		return types.ErrPermit2InvalidSpender
 	}
-
-	// Step 5: Verify witness.to matches payTo
-	payTo := common.HexToAddress(req.PayTo)
-	if auth.Witness.To != payTo {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2RecipientMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+	if !common.IsHexAddress(req.PayTo) || auth.Witness.To != common.HexToAddress(req.PayTo) {
+		return types.ErrPermit2RecipientMismatch
 	}
-
-	// Step 6: Deadline not expired (with 6-second buffer for block propagation)
 	now := time.Now().Unix()
 	if auth.Deadline.Cmp(big.NewInt(now+evm.Permit2DeadlineBuffer)) < 0 {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2DeadlineExpired.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+		return types.ErrPermit2DeadlineExpired
 	}
-
-	// Step 7: ValidAfter not in the future
 	if auth.Witness.ValidAfter.Cmp(big.NewInt(now)) > 0 {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2NotYetValid.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+		return types.ErrPermit2NotYetValid
 	}
+	amount, ok := new(big.Int).SetString(req.Amount, 10)
+	if !ok || auth.Permitted.Amount.Cmp(amount) != 0 {
+		return types.ErrPermit2AmountMismatch
+	}
+	token := evm.GetTokenAddress(req.Network, req.Asset)
+	if token == (common.Address{}) || auth.Permitted.Token != token {
+		return types.ErrPermit2TokenMismatch
+	}
+	return nil
+}
 
-	// Step 8: Amount must exactly match requirement
-	reqAmount, ok := new(big.Int).SetString(req.Amount, 10)
-	if !ok {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2AmountMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+func (t *EVMFacilitator) permit2Payment(payload *types.PaymentPayload, req *types.PaymentRequirements, raw []byte) (*permit2Payment, *types.PaymentVerifyResponse) {
+	var p evm.Permit2Payload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrInvalidPayloadFormat.Error()}
 	}
-	if auth.Permitted.Amount.Cmp(reqAmount) != 0 {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2AmountMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+	auth := p.Permit2Authorization
+	if auth == nil || auth.Nonce == nil || auth.Deadline == nil || auth.Permitted.Amount == nil || auth.Witness.ValidAfter == nil {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrInvalidPayloadFormat.Error()}
 	}
+	payer := auth.From.String()
+	if invalid := t.validateEVMPaymentEnvelope(payload, req, payer); invalid != nil {
+		return nil, invalid
+	}
+	if err := permit2TermsMismatch(auth, req); err != nil {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: err.Error(), Payer: payer}
+	}
+	return t.signedPermit2(auth, p.Signature, req.Network)
+}
 
-	// Step 9: Token matches requirement asset
-	tokenAddr := evm.GetTokenAddress(payload.Accepted.Network, req.Asset)
-	if tokenAddr == (common.Address{}) {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2TokenMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+func (t *EVMFacilitator) signedPermit2(auth *evm.Permit2Authorization, signature, network string) (*permit2Payment, *types.PaymentVerifyResponse) {
+	payer := auth.From.String()
+	chainID := evm.GetChainID(network)
+	if chainID == nil {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrInvalidNetwork.Error(), Payer: payer}
 	}
-	if auth.Permitted.Token != tokenAddr {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2TokenMismatch.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+	if chainID.Cmp(t.networkID) != 0 {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrNetworkIDMismatch.Error(), Payer: payer}
 	}
-
-	// Step 10: EIP-712 signature verification
-	sig, err := evm.ParseSignature(permit2Payload.Signature)
+	sig, err := evm.ParseSignature(signature)
 	if err != nil {
-		return nil, err
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrInvalidSignatureFormat.Error(), InvalidMessage: err.Error(), Payer: payer}
 	}
 	digest := evm.HashPermit2(auth, chainID)
 	pubkey, err := evm.Ecrecover(digest, sig)
-	if err != nil {
-		return nil, err
+	if err != nil || !evm.VerifySignature(pubkey, digest, sig[:64]) || evm.PubkeyToAddress(pubkey) != auth.From {
+		return nil, &types.PaymentVerifyResponse{InvalidReason: types.ErrPermit2InvalidSignature.Error(), Payer: payer}
 	}
-	if valid := evm.VerifySignature(pubkey, digest, sig[:64]); !valid {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2InvalidSignature.Error(),
-			Payer:         auth.From.String(),
-		}, nil
+	return &permit2Payment{auth: auth, signature: sig}, nil
+}
+
+func (t *EVMFacilitator) verifyPermit2(ctx context.Context, payload *types.PaymentPayload, req *types.PaymentRequirements, raw []byte, client *ethclient.Client) (*types.PaymentVerifyResponse, error) {
+	payment, invalid := t.permit2Payment(payload, req, raw)
+	if invalid != nil {
+		return invalid, nil
 	}
-	if evm.PubkeyToAddress(pubkey) != auth.From {
-		return &types.PaymentVerifyResponse{
-			IsValid:       false,
-			InvalidReason: types.ErrPermit2InvalidSignature.Error(),
-			Payer:         auth.From.String(),
-		}, nil
-	}
+	auth := payment.auth
 
 	// Step 11: Check ERC20 balance
 	// Bind to the token contract for balanceOf (not the proxy)
@@ -859,35 +775,12 @@ func (t *EVMFacilitator) verifyPermit2(ctx context.Context, payload *types.Payme
 
 func (t *EVMFacilitator) settlePermit2(ctx context.Context, payload *types.PaymentPayload, req *types.PaymentRequirements, raw []byte) (*types.PaymentSettleResponse, error) {
 	network := types.Network(req.Network)
-
-	var permit2Payload evm.Permit2Payload
-	if err := json.Unmarshal(raw, &permit2Payload); err != nil {
-		return &types.PaymentSettleResponse{
-			Success:     false,
-			ErrorReason: types.ErrInvalidPayloadFormat.Error(),
-			Network:     network,
-		}, nil
+	payment, invalid := t.permit2Payment(payload, req, raw)
+	if invalid != nil {
+		return evmSettleResponseFromInvalid(invalid, network), nil
 	}
-	auth := permit2Payload.Permit2Authorization
-	if auth == nil || auth.Nonce == nil || auth.Deadline == nil ||
-		auth.Permitted.Amount == nil || auth.Witness.ValidAfter == nil {
-		return &types.PaymentSettleResponse{
-			Success:     false,
-			ErrorReason: types.ErrInvalidPayloadFormat.Error(),
-			Network:     network,
-		}, nil
-	}
+	auth := payment.auth
 	payer := auth.From.String()
-
-	networkID := evm.GetChainID(req.Network)
-	if networkID == nil {
-		return &types.PaymentSettleResponse{
-			Success:     false,
-			ErrorReason: types.ErrInvalidNetwork.Error(),
-			Payer:       payer,
-			Network:     network,
-		}, nil
-	}
 
 	// Bind to x402ExactPermit2Proxy contract
 	client, _, err := dialEVMEndpoint(ctx, t.network, t.activeEVMEndpoint())
@@ -913,21 +806,6 @@ func (t *EVMFacilitator) settlePermit2(ctx context.Context, payload *types.Payme
 		}, nil
 	}
 
-	clientSig, err := evm.ParseSignature(permit2Payload.Signature)
-	if err != nil {
-		return &types.PaymentSettleResponse{
-			Success:      false,
-			ErrorReason:  types.ErrInvalidSignatureFormat.Error(),
-			ErrorMessage: err.Error(),
-			Payer:        payer,
-			Network:      network,
-		}, nil
-	}
-
-	// Build settle() arguments
-	// Note: abigen generates Struct0 for (address, uint256) tuples and Struct1 for the permit tuple.
-	// Struct0 is reused for both TokenPermissions (token, amount) and Witness (to, validAfter)
-	// because they share the same ABI shape (address, uint256).
 	permitArg := permit2.Struct1{
 		Permitted: permit2.Struct0{
 			Token:  auth.Permitted.Token,
@@ -936,22 +814,18 @@ func (t *EVMFacilitator) settlePermit2(ctx context.Context, payload *types.Payme
 		Nonce:    auth.Nonce,
 		Deadline: auth.Deadline,
 	}
-	// Witness fields map to Struct0: Token→To, Amount→ValidAfter
-	witnessArg := permit2.Struct0{
-		Token:  auth.Witness.To,
-		Amount: auth.Witness.ValidAfter,
-	}
+	witnessArg := permit2.Witness{To: auth.Witness.To, ValidAfter: auth.Witness.ValidAfter}
 
 	tx, err := proxyContract.Settle(
 		&bind.TransactOpts{
 			Context: ctx,
-			Signer:  evm.ToGethSigner(t.signer, networkID),
+			Signer:  evm.ToGethSigner(t.signer, t.networkID),
 			From:    t.address,
 		},
 		permitArg,
 		auth.From,
 		witnessArg,
-		clientSig,
+		payment.signature,
 	)
 	if err != nil {
 		return &types.PaymentSettleResponse{
