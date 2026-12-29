@@ -1,6 +1,6 @@
 module github.com/gosuda/x402-facilitator/scheme/evm
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0
@@ -8,7 +8,7 @@ require (
 	github.com/gosuda/x402-facilitator v0.0.5
 	github.com/stretchr/testify v1.11.1
 	github.com/x402-foundation/x402/go v0.0.0-20260411143128-ea0768cd7e69
-	golang.org/x/crypto v0.54.0
+	golang.org/x/crypto v0.61.0
 )
 
 require (
@@ -34,9 +34,9 @@ require (
 	github.com/tklauser/numcpus v0.6.1 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	golang.org/x/exp v0.0.0-20240719175910-8a7402abbf56 // indirect
-	golang.org/x/net v0.57.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/sys v0.47.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
