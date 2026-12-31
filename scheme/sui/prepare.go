@@ -9,6 +9,21 @@ import (
 	"strings"
 )
 
+// InsufficientBalanceError means the combined address and coin balances
+// reported by GetBalance cannot cover the payment. Amounts are atomic units.
+type InsufficientBalanceError struct {
+	CoinType                              string
+	Required, AddressBalance, CoinBalance uint64
+}
+
+func (e *InsufficientBalanceError) Error() string {
+	return fmt.Sprintf("insufficient %s balance: need %d, address balance %d, coin object balance %d", e.CoinType, e.Required, e.AddressBalance, e.CoinBalance)
+}
+
+// ErrInsufficientCoinObjects means GetBalance covered the payment but the
+// objects available for consolidation did not. No shortfall can be inferred.
+var ErrInsufficientCoinObjects = errors.New("insufficient coin objects for consolidation")
+
 // PreparedPayment is the unsigned artifact set a payer needs to fund an x402
 // Sui gasless-stablecoin payment. Both transactions are base64 encoded
 // unsigned TransactionData bytes sharing one expiration window: sign them
@@ -73,7 +88,7 @@ func PreparePayment(ctx context.Context, payment GaslessStablecoinObjectBalanceP
 	}
 	defer client.Close()
 
-	balance, err := client.Balance(ctx, sender, coinType)
+	balance, confirmed, err := client.balanceSummary(ctx, sender, coinType)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +96,13 @@ func PreparePayment(ctx context.Context, payment GaslessStablecoinObjectBalanceP
 	var consolidationAmount uint64
 	if balance.AddressBalance < paymentAmount {
 		if balance.CoinBalance < paymentAmount-balance.AddressBalance {
-			return nil, fmt.Errorf("insufficient %s balance: need %d, address balance %d, coin object balance %d", coinType, paymentAmount, balance.AddressBalance, balance.CoinBalance)
+			if !confirmed {
+				return nil, errors.New("incomplete or inconsistent Sui balance response")
+			}
+			return nil, &InsufficientBalanceError{
+				CoinType: coinType, Required: paymentAmount,
+				AddressBalance: balance.AddressBalance, CoinBalance: balance.CoinBalance,
+			}
 		}
 
 		coinObjects, err := client.ListOwnedCoinObjects(ctx, sender, coinType)
@@ -104,7 +125,7 @@ func PreparePayment(ctx context.Context, payment GaslessStablecoinObjectBalanceP
 		}
 
 		if consolidationAmount < paymentAmount-balance.AddressBalance {
-			return nil, fmt.Errorf("insufficient %s balance: need %d, address balance %d, coin object balance %d", coinType, paymentAmount, balance.AddressBalance, consolidationAmount)
+			return nil, fmt.Errorf("%w: %s, need %d, address balance %d, coin object balance %d", ErrInsufficientCoinObjects, coinType, paymentAmount, balance.AddressBalance, consolidationAmount)
 		}
 	}
 

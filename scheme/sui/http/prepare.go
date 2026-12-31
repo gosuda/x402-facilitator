@@ -225,6 +225,9 @@ func (p *Preparer) WritePrepare(w http.ResponseWriter, r *http.Request, sender s
 		Endpoints: p.endpoints,
 	})
 	if err != nil {
+		if writeBalanceError(w, p.requirements.Network, err) {
+			return
+		}
 		http.Error(w, "prepare payment: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -245,6 +248,46 @@ func (p *Preparer) WritePrepare(w http.ResponseWriter, r *http.Request, sender s
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(response)
+}
+
+// Only report an amount when the ledger's combined balance is short.
+// Keep both representations as strings so clients need no asset registry
+// and never round a uint64 through a floating-point JSON number.
+func writeBalanceError(w http.ResponseWriter, network string, err error) bool {
+	var short *sui.InsufficientBalanceError
+	var status int
+	body := map[string]string{"network": network}
+	switch {
+	case errors.Is(err, sui.ErrInsufficientCoinObjects):
+		status = http.StatusConflict
+		body["code"] = "coin_objects_unavailable"
+	case errors.As(err, &short):
+		atomic := strconv.FormatUint(short.Required-short.AddressBalance-short.CoinBalance, 10)
+		amount, formatErr := sui.FormatStablecoinAtomicAmount(network, short.CoinType, atomic)
+		if formatErr != nil {
+			return false
+		}
+		status = http.StatusUnprocessableEntity
+		body["code"] = "insufficient_balance"
+		body["asset"] = short.CoinType
+		body["shortfallAtomic"] = atomic
+		body["shortfall"] = amount
+		if info := sui.GetNetworkInfo(network); info != nil {
+			for symbol, coinType := range info.StablecoinTypes {
+				if coinType == short.CoinType {
+					body["symbol"] = symbol
+					break
+				}
+			}
+		}
+	default:
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+	return true
 }
 
 // publicURLForPath resolves a public absolute URL from request forwarding
