@@ -193,7 +193,15 @@ func (c *Client) ListOwnedCoinObjects(ctx context.Context, owner string, coinTyp
 }
 
 func (c *Client) Balance(ctx context.Context, owner string, coinType string) (BalanceSummary, error) {
+	balance, _, err := c.balanceSummary(ctx, owner, coinType)
+	return balance, err
+}
+
+// Missing optional RPC fields read as zero. Distinguish such replies
+// from explicit, consistent totals before reporting a payer shortfall.
+func (c *Client) balanceSummary(ctx context.Context, owner string, coinType string) (BalanceSummary, bool, error) {
 	var balance BalanceSummary
+	var confirmed bool
 	if err := c.call(ctx, func(ctx context.Context, endpoint string) error {
 		response, err := c.grpc.GetBalance(ctx, endpoint, owner, coinType)
 		if err != nil {
@@ -205,12 +213,16 @@ func (c *Client) Balance(ctx context.Context, owner string, coinType string) (Ba
 				AddressBalance: value.GetAddressBalance(),
 				CoinBalance:    value.GetCoinBalance(),
 			}
+			confirmed = value.Balance != nil && value.AddressBalance != nil && value.CoinBalance != nil &&
+				NormalizeType(value.GetCoinType()) == NormalizeType(coinType) &&
+				balance.Balance >= balance.AddressBalance &&
+				balance.Balance-balance.AddressBalance == balance.CoinBalance
 		}
 		return nil
 	}); err != nil {
-		return BalanceSummary{}, fmt.Errorf("failed to get Sui balance: %w", err)
+		return BalanceSummary{}, false, fmt.Errorf("failed to get Sui balance: %w", err)
 	}
-	return balance, nil
+	return balance, confirmed, nil
 }
 
 func (c *Client) AddressBalance(ctx context.Context, owner string, coinType string) (uint64, error) {

@@ -1440,11 +1440,19 @@ func (m *GetBalanceRequest) appendTo(b []byte) []byte {
 }
 
 type Balance struct {
+	CoinType       *string
 	Balance        *uint64
 	AddressBalance *uint64
 	CoinBalance    *uint64
 }
 
+func (m *Balance) GetCoinType() string {
+	if m != nil && m.CoinType != nil {
+		return *m.CoinType
+	}
+	var zero string
+	return zero
+}
 func (m *Balance) GetBalance() uint64 {
 	if m != nil && m.Balance != nil {
 		return *m.Balance
@@ -1473,6 +1481,19 @@ func (m *Balance) merge(d decoder) error {
 			return err
 		}
 		switch tag >> 3 {
+		case 1:
+			if tag != 10 {
+				return errInvalid
+			}
+			v, err := d.bytes()
+			if err != nil {
+				return err
+			}
+			if !utf8.Valid(v) {
+				return errInvalid
+			}
+			value := string(v)
+			m.CoinType = &value
 		case 3:
 			if tag != 24 {
 				return errInvalid

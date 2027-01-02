@@ -197,7 +197,24 @@ async function requestPrepare(fetcher, prepareURL, prepareBody, signal) {
         body: JSON.stringify(prepareBody),
     });
     if (!response.ok) {
-        throw new Error(await response.text());
+        const text = await response.text();
+        let detail;
+        try {
+            detail = JSON.parse(text);
+        } catch {
+            // Older facilitators and upstream failures return plain text.
+            throw new Error(text);
+        }
+        if (response.status === 409 && detail?.code === 'coin_objects_unavailable') {
+            throw new Error('The reported balance covers the payment, but the coin objects are not available for consolidation. Refresh your wallet and retry.');
+        }
+        if (response.status === 422 && detail?.code === 'insufficient_balance'
+            && typeof detail.shortfall === 'string' && /^\d+(?:\.\d+)?$/.test(detail.shortfall)
+            && /[1-9]/.test(detail.shortfall) && typeof detail.symbol === 'string' && detail.symbol
+            && typeof detail.network === 'string' && detail.network) {
+            throw new Error(`Balance on ${detail.network} is short by ${detail.shortfall} ${detail.symbol}.`);
+        }
+        throw new Error(text);
     }
     return response.json();
 }

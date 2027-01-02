@@ -180,6 +180,10 @@ func TestPreparePaymentRejectsInsufficientTotalBalance(t *testing.T) {
 	})
 	require.Nil(t, prepared)
 	require.ErrorContains(t, err, "insufficient")
+	var short *InsufficientBalanceError
+	require.ErrorAs(t, err, &short)
+	require.Equal(t, uint64(7000), short.Required-short.AddressBalance-short.CoinBalance)
+	require.NotErrorIs(t, err, ErrInsufficientCoinObjects)
 	require.Equal(t, []string{"GetBalance"}, methods)
 }
 
@@ -214,6 +218,9 @@ func TestPreparePaymentRejectsInsufficientCoinObjectSum(t *testing.T) {
 	require.Nil(t, prepared)
 	require.ErrorContains(t, err, "insufficient")
 	require.ErrorContains(t, err, "coin object balance 6000")
+	require.ErrorIs(t, err, ErrInsufficientCoinObjects)
+	var short *InsufficientBalanceError
+	require.NotErrorAs(t, err, &short)
 	require.Equal(t, []string{"GetBalance", "ListOwnedObjects"}, methods)
 }
 

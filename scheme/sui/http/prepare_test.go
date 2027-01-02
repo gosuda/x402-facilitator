@@ -310,12 +310,96 @@ func TestPrepareHandlerMethodIsPostOnly(t *testing.T) {
 	require.Equal(t, http.MethodPost, recorder.Header().Get("Allow"))
 }
 
+func TestPrepareHandlerBalanceErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		coins  uint64
+		status int
+		code   string
+	}{
+		{"reported shortfall", 2000, http.StatusUnprocessableEntity, "insufficient_balance"},
+		{"incomplete coin listing", 50000, http.StatusConflict, "coin_objects_unavailable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &suiLedgerGRPCTestServer{
+				getBalance: func(context.Context, *rpcv2.GetBalanceRequest) (*rpcv2.GetBalanceResponse, error) {
+					return suiBalanceGRPCResult(1000, tt.coins), nil
+				},
+				listOwnedObjects: func(context.Context, *rpcv2.ListOwnedObjectsRequest) (*rpcv2.ListOwnedObjectsResponse, error) {
+					return &rpcv2.ListOwnedObjectsResponse{Objects: []*rpcv2.Object{
+						suiCoinObjectGRPCResult("0x1111", 7, 6000),
+					}}, nil
+				},
+			}
+			handler := newTestPrepareHandler(t, []string{newSuiLedgerGRPCTestServer(t, server)})
+			recorder := postPrepare(t, handler, `{"sender":"`+testSender+`"}`, nil)
+			require.Equal(t, tt.status, recorder.Code)
+			require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
+			require.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+			body := decodePrepareResponse(t, recorder)
+			require.Equal(t, tt.code, body["code"])
+			require.Equal(t, testNetwork, body["network"])
+			require.NotContains(t, body, "paymentTransaction")
+			if tt.status == http.StatusConflict {
+				require.NotContains(t, body, "shortfall")
+				require.NotContains(t, body, "shortfallAtomic")
+				return
+			}
+			require.Equal(t, "USDC", body["symbol"])
+			require.Equal(t, sui.TestnetUSDCType, body["asset"])
+			require.Equal(t, "7000", body["shortfallAtomic"])
+			require.Equal(t, "0.007", body["shortfall"])
+		})
+	}
+}
+
+func TestBalanceErrorPreservesLargeShortfall(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	require.True(t, writeBalanceError(recorder, "sui:mainnet", &sui.InsufficientBalanceError{
+		CoinType: sui.USDCType, Required: ^uint64(0), AddressBalance: 1, CoinBalance: 1,
+	}))
+	body := decodePrepareResponse(t, recorder)
+	require.Equal(t, "18446744073709551613", body["shortfallAtomic"])
+	require.Equal(t, "18446744073709.551613", body["shortfall"])
+}
+
+func TestPrepareHandlerUnconfirmedBalanceIsBadGateway(t *testing.T) {
+	for _, response := range []*rpcv2.GetBalanceResponse{
+		{},
+		{Balance: &rpcv2.Balance{Balance: testPtr(uint64(0))}},
+		{Balance: &rpcv2.Balance{CoinType: testPtr(sui.TestnetUSDCType), Balance: testPtr(uint64(10000)),
+			AddressBalance: testPtr(uint64(1)), CoinBalance: testPtr(uint64(2))}},
+		{Balance: &rpcv2.Balance{CoinType: testPtr(sui.USDCType), Balance: testPtr(uint64(3)),
+			AddressBalance: testPtr(uint64(1)), CoinBalance: testPtr(uint64(2))}},
+	} {
+		server := &suiLedgerGRPCTestServer{
+			getBalance: func(context.Context, *rpcv2.GetBalanceRequest) (*rpcv2.GetBalanceResponse, error) {
+				return response, nil
+			},
+		}
+		handler := newTestPrepareHandler(t, []string{newSuiLedgerGRPCTestServer(t, server)})
+		recorder := postPrepare(t, handler, `{"sender":"`+testSender+`"}`, nil)
+		require.Equal(t, http.StatusBadGateway, recorder.Code)
+		require.NotContains(t, recorder.Body.String(), "shortfall")
+	}
+}
+
 func TestPrepareHandlerRPCFailureIsBadGateway(t *testing.T) {
-	// getBalance stays unimplemented, so the RPC call itself fails.
-	endpoint := newSuiLedgerGRPCTestServer(t, nil)
+	// Stop the request on the fake's RPC failure. Otherwise the client
+	// retries against public testnet and may get a real balance for 0x1234.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endpoint := newSuiLedgerGRPCTestServer(t, &suiLedgerGRPCTestServer{
+		getBalance: func(context.Context, *rpcv2.GetBalanceRequest) (*rpcv2.GetBalanceResponse, error) {
+			cancel()
+			return nil, status.Error(codes.Unavailable, "balance unavailable")
+		},
+	})
 	handler := newTestPrepareHandler(t, []string{endpoint})
 
-	recorder := postPrepare(t, handler, `{"sender":"`+testSender+`"}`, nil)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/x402/prepare", strings.NewReader(`{"sender":"`+testSender+`"}`))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusBadGateway, recorder.Code)
 	responseBody, err := io.ReadAll(recorder.Body)
 	require.NoError(t, err)

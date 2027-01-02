@@ -50,7 +50,7 @@ var projection = map[p.Name]string{
 	"ListOwnedObjectsResponse":    "objects next_page_token",
 	"VerifySignatureResponse":     "is_valid",
 	"Checkpoint":                  "digest",
-	"Balance":                     "balance address_balance coin_balance",
+	"Balance":                     "coin_type balance address_balance coin_balance",
 	"Object":                      "object_id version digest object_type balance previous_transaction",
 	"ExecutedTransaction":         "digest effects checkpoint timestamp balance_changes",
 	"Timestamp":                   "seconds nanos",
