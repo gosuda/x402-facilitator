@@ -193,6 +193,20 @@ one fixed contract, while applications routing a shared prepare endpoint
 over multiple paid contracts build a `Preparer` per contract
 (`NewPreparer`) and call `WritePrepare` after their own route selection.
 
+The Sui client uses unary gRPC over Go's HTTP/2 transport. It supports the
+eight calls used for payment preparation, simulation, signature verification,
+submission and lookup, not streaming or compressed messages. Read operations
+can fail over to another endpoint. Once a transaction may have been submitted,
+the client does not send it to another node on an ambiguous response. The
+facilitator looks it up by digest instead.
+
+`scheme/sui.Client` callers need no import changes. Direct callers of
+`scheme/sui/grpc.GRPCClient` now use the projected types from
+`scheme/sui/grpc/wire` instead of the full generated protobuf types. The
+full Sui bindings remain the schema source and the reference server for tests,
+not a runtime dependency of the payment client. After updating those bindings,
+run `go generate ./scheme/sui/grpc/wire` and `go test ./scheme/sui/...`.
+
 ## Resource server (HTTP integration)
 
 `resource/http` (package `x402http`) is a chain-blind, application-blind

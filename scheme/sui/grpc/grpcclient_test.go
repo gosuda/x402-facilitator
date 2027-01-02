@@ -1,94 +1,186 @@
 package suigrpc
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 
-func TestGRPCClientReusesConnectionByNormalizedEndpoint(t *testing.T) {
-	client := NewGRPCClient()
-	defer client.Close()
+	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/wire"
+)
 
-	first, err := client.conn("http://127.0.0.1:1234")
-	if err != nil {
-		t.Fatal(err)
+func testServer(t *testing.T, tls bool, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	s := httptest.NewUnstartedServer(handler)
+	if tls {
+		s.EnableHTTP2 = true
+		s.StartTLS()
+	} else {
+		s.Config.Protocols = new(http.Protocols)
+		s.Config.Protocols.SetUnencryptedHTTP2(true)
+		s.Start()
 	}
-	second, err := client.conn("127.0.0.1:1234")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if first != second {
-		t.Fatal("expected normalized endpoint to reuse cached connection")
-	}
-	if got := len(client.conns); got != 1 {
-		t.Fatalf("expected 1 cached connection, got %d", got)
-	}
+	t.Cleanup(s.Close)
+	return s
 }
 
-func TestGRPCClientCloseClearsConnectionCache(t *testing.T) {
-	client := NewGRPCClient()
+const emptyFrame = "\x00\x00\x00\x00\x00"
 
-	if _, err := client.conn("http://127.0.0.1:1234"); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := len(client.conns); got != 0 {
-		t.Fatalf("expected empty connection cache, got %d", got)
-	}
-}
-
-func TestNormalizeEndpointPreservesGRPCResolverTargets(t *testing.T) {
-	tests := []struct {
-		name       string
-		endpoint   string
-		wantTarget string
-		wantTLS    bool
-	}{
-		{
-			name:       "dns with explicit port",
-			endpoint:   "dns:///example.com:443",
-			wantTarget: "dns:///example.com:443",
-			wantTLS:    true,
-		},
-		{
-			name:       "dns with default port",
-			endpoint:   "dns:///example.com",
-			wantTarget: "dns:///example.com:443",
-			wantTLS:    true,
-		},
-		{
-			name:       "passthrough localhost with explicit port",
-			endpoint:   "passthrough:///127.0.0.1:50051",
-			wantTarget: "passthrough:///127.0.0.1:50051",
-			wantTLS:    false,
-		},
-		{
-			name:       "passthrough localhost with default port",
-			endpoint:   "passthrough:///localhost",
-			wantTarget: "passthrough:///localhost:443",
-			wantTLS:    false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			target, useTLS, err := normalizeEndpoint(tt.endpoint)
-			if err != nil {
+func TestUnaryHTTP2(t *testing.T) {
+	for _, tls := range []bool{false, true} {
+		peers := make(chan string, 3)
+		s := testServer(t, tls, func(w http.ResponseWriter, r *http.Request) {
+			peers <- r.RemoteAddr
+			if r.ProtoMajor != 2 || (r.TLS != nil) != tls || r.Method != "POST" || r.URL.Path != rpcv2.GetServiceInfoPath {
+				t.Errorf("unexpected request: %s %s %s TLS=%t", r.Method, r.URL, r.Proto, r.TLS != nil)
+			}
+			if r.Header.Get("Content-Type") != "application/grpc" || r.Header.Get("Te") != "trailers" || r.Header.Get("Accept-Encoding") != "" || !regexp.MustCompile(`^[1-9][0-9]{0,7}[numSMH]$`).MatchString(r.Header.Get("Grpc-Timeout")) {
+				t.Errorf("unexpected headers: %v", r.Header)
+			}
+			if body, err := io.ReadAll(r.Body); err != nil || string(body) != emptyFrame {
+				t.Errorf("request frame %x: %v", body, err)
+			}
+			w.Header().Set("Content-Type", "application/grpc+proto")
+			w.Header().Set("Trailer", "Grpc-Status")
+			io.WriteString(w, emptyFrame)
+			w.Header().Set("Grpc-Status", "0")
+		})
+		c := NewGRPCClient()
+		defer c.Close()
+		alias := "dns:///" + s.Listener.Addr().String()
+		if tls {
+			untrusted := NewGRPCClient()
+			defer untrusted.Close()
+			if _, err := untrusted.GetServiceInfo(t.Context(), s.URL); err == nil {
+				t.Fatal("accepted untrusted server certificate")
+			}
+			c.transport.TLSClientConfig = s.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			alias = "grpcs://" + s.Listener.Addr().String()
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		call := func(endpoint string) string {
+			t.Helper()
+			if _, err := c.GetServiceInfo(ctx, endpoint); err != nil {
 				t.Fatal(err)
 			}
-			if target != tt.wantTarget {
-				t.Fatalf("expected target %q, got %q", tt.wantTarget, target)
-			}
-			if useTLS != tt.wantTLS {
-				t.Fatalf("expected TLS %t, got %t", tt.wantTLS, useTLS)
+			return <-peers
+		}
+		first := call(s.URL)
+		if call(alias) != first {
+			t.Error("connection not reused")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if call(s.URL) == first {
+			t.Error("idle connection survived Close")
+		}
+	}
+}
+
+func TestUnaryRejectsInvalidResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame, status, want string
+	}{
+		{"trailers only", "", "7", "7: denied +reason"},
+		{"status after message", emptyFrame, "13", "13: denied +reason"},
+		{"no status", emptyFrame, "", "grpc-status"},
+		{"invalid success", emptyFrame, "00", "grpc-status"},
+		{"header success", emptyFrame, "0", "trailing status"},
+		{"missing message", "", "0", "missing unary"},
+		{"truncated header", "\x00", "0", "header"},
+		{"truncated payload", "\x00\x00\x00\x00\x01", "0", "message"},
+		{"compressed", "\x01\x00\x00\x00\x00", "0", "compression"},
+		{"oversized", "\x00\x00\x40\x00\x01", "0", "too large"},
+		{"duplicate message", emptyFrame + emptyFrame, "0", "extra data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t, false, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/grpc")
+				if tc.name == "trailers only" || tc.name == "header success" {
+					w.Header().Set("Grpc-Status", tc.status)
+					w.Header().Set("Grpc-Message", "denied%20+reason")
+					io.WriteString(w, tc.frame)
+					return
+				}
+				w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+				w.WriteHeader(200)
+				io.WriteString(w, tc.frame)
+				if tc.status != "" {
+					w.Header().Set("Grpc-Status", tc.status)
+				}
+				w.Header().Set("Grpc-Message", "denied%20+reason")
+			})
+			c := NewGRPCClient()
+			defer c.Close()
+			if got, err := c.GetServiceInfo(t.Context(), s.URL); got != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, %v; want error containing %q", got, err, tc.want)
 			}
 		})
 	}
 }
 
-func TestNormalizeEndpointRejectsEmptyResolverTarget(t *testing.T) {
-	if _, _, err := normalizeEndpoint("dns:///"); err == nil {
-		t.Fatal("expected error")
+func TestSubmissionNotReplayed(t *testing.T) {
+	var calls atomic.Int32
+	s := testServer(t, false, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, "/other", http.StatusFound)
+	})
+	c := NewGRPCClient()
+	defer c.Close()
+	call := func(endpoint string) error {
+		_, err := c.ExecuteTransaction(t.Context(), endpoint, []byte{1}, [][]byte{{2}})
+		return err
+	}
+	if err := call(s.URL); !errors.Is(err, ErrSubmissionUnknown) || calls.Load() != 1 {
+		t.Fatalf("redirect: %v, calls: %d", err, calls.Load())
+	}
+	s.Close()
+	if err := call(s.URL); err == nil || errors.Is(err, ErrSubmissionUnknown) {
+		t.Fatalf("connection refused: %v", err)
+	}
+}
+
+func TestCancelSubmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := testServer(t, false, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		cancel()
+		<-r.Context().Done()
+	})
+	c := NewGRPCClient()
+	defer c.Close()
+	_, err := c.ExecuteTransaction(ctx, s.URL, []byte{1}, [][]byte{{2}})
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrSubmissionUnknown) {
+		t.Fatal(err)
+	}
+}
+
+func TestNormalizeEndpoint(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		"dns:///example.com":       "https://example.com:443",
+		"passthrough:///localhost": "http://localhost:443",
+		"grpc://example.com":       "http://example.com:443",
+		"http://example.com":       "http://example.com:80",
+		"https://127.0.0.1:8443":   "https://127.0.0.1:8443",
+		"[::1]":                    "http://[::1]:443",
+		"dns:///":                  "",
+		"https:///missing":         "",
+		"ftp://example.com":        "",
+	} {
+		got, err := normalizeEndpoint(endpoint)
+		if got != want || (err != nil) != (want == "") {
+			t.Errorf("%s: got %q, %v; want %q", endpoint, got, err, want)
+		}
 	}
 }
