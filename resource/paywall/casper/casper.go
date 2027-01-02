@@ -1,17 +1,17 @@
-package paywall
+// Package casper provides the Casper paywall backend.
+package casper
 
 import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
 
 	facilitatorclient "github.com/gosuda/x402-facilitator/api/client"
+	"github.com/gosuda/x402-facilitator/resource/paywall"
 	casperscheme "github.com/gosuda/x402-facilitator/scheme/casper"
-	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
 )
 
 // casperNetwork pays in wCSPR through a hosted Casper facilitator.
@@ -22,11 +22,13 @@ type casperNetwork struct {
 	facilitator *facilitatorclient.Client
 }
 
-func newCasperNetwork(name string, cfg Config) (network, error) {
+// Open validates the network and opens its shared payment runtime.
+func Open(cfg paywall.Config) (paywall.Network, error) {
+	name := cfg.Network
 	if casperscheme.GetNetworkInfo(name) == nil {
 		return nil, fmt.Errorf("unsupported Casper network %q", name)
 	}
-	if err := rejectOptions(cfg.Options); err != nil {
+	if err := cfg.CheckOptions(); err != nil {
 		return nil, err
 	}
 	asset := strings.ToLower(strings.TrimSpace(cfg.Asset))
@@ -44,9 +46,9 @@ func newCasperNetwork(name string, cfg Config) (network, error) {
 	return &casperNetwork{network: name, asset: asset, payTo: payTo, facilitator: facilitator}, nil
 }
 
-func newCasperFacilitatorClient(cfg Config) (*facilitatorclient.Client, error) {
+func newCasperFacilitatorClient(cfg paywall.Config) (*facilitatorclient.Client, error) {
 	endpoint := casperscheme.DefaultFacilitatorURL
-	if endpoints := compactEndpoints(cfg.Endpoints); len(endpoints) > 0 {
+	if endpoints := cfg.Endpoints; len(endpoints) > 0 {
 		endpoint = endpoints[0]
 	}
 	token := strings.TrimSpace(cfg.FacilitatorToken)
@@ -85,22 +87,17 @@ func isLoopbackHost(hostname string) bool {
 	return err == nil && net.IP(addr.AsSlice()).IsLoopback()
 }
 
-func (n *casperNetwork) policy(prefix, amount string) (*policy, error) {
+func (n *casperNetwork) Policy(prefix, amount string) (*paywall.Policy, error) {
 	motes, err := casperscheme.CSPRToMotes(amount)
 	if err != nil {
 		return nil, err
 	}
-	req := requirements(n.network, n.asset, motes.String(), n.payTo, map[string]any{
+	req := paywall.Requirements(n.network, n.asset, motes.String(), n.payTo, map[string]any{
 		"asset":               casperscheme.WCSPRSymbol,
 		"assetTransferMethod": "casper-cep18-transfer",
 		"decimals":            casperscheme.MoteDecimals,
 	})
-	return newPolicy(prefix, req, n.facilitator)
+	return paywall.NewPolicy(prefix, req, n.facilitator)
 }
 
-// clientJS keeps serving the shared browser client on every network so a
-// page that imports it loads; only Sui routes answer its prepare call with
-// transactions.
-func (n *casperNetwork) clientJS() http.Handler { return suihttp.ClientHandler() }
-
-func (n *casperNetwork) close() error { return nil }
+func (n *casperNetwork) Close() error { return nil }
