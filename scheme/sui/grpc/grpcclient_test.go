@@ -145,7 +145,10 @@ func TestSubmissionNotReplayed(t *testing.T) {
 		t.Fatalf("redirect: %v, calls: %d", err, calls.Load())
 	}
 	s.Close()
-	if err := call(s.URL); err == nil || errors.Is(err, ErrSubmissionUnknown) {
+	refused := NewGRPCClient()
+	defer refused.Close()
+	_, err := refused.ExecuteTransaction(t.Context(), s.URL, []byte{1}, [][]byte{{2}})
+	if err == nil || errors.Is(err, ErrSubmissionUnknown) {
 		t.Fatalf("connection refused: %v", err)
 	}
 }
