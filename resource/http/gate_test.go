@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -385,4 +386,173 @@ func TestWrapForwardsRequirementsAndAcceptedRoundTrip(t *testing.T) {
 	expected := testRequirements
 	expected.Extra = map[string]interface{}{"paymentFlow": PaymentFlowUpfront}
 	require.Equal(t, expected, *stub.reqs, "settle receives the configured contract with the advertised flow, not the client's")
+}
+
+func expectedReceipt(t *testing.T) string {
+	t.Helper()
+	receipt, err := json.Marshal(testSettleResponse)
+	require.NoError(t, err)
+	return base64.StdEncoding.EncodeToString(receipt)
+}
+
+func doPaidRequest(t *testing.T, handler http.Handler) (int, http.Header, string) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	req := paidRequest(t, v2Payload())
+	parsedURL, err := req.URL.Parse(srv.URL + "/resource")
+	require.NoError(t, err)
+	req.URL = parsedURL
+	req.RequestURI = ""
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+// statusRecordingWriter records every WriteHeader call together with a
+// snapshot of the headers at that moment.
+type statusRecordingWriter struct {
+	header   http.Header
+	statuses []int
+	headers  []http.Header
+}
+
+func newStatusRecordingWriter() *statusRecordingWriter {
+	return &statusRecordingWriter{header: make(http.Header)}
+}
+
+func (w *statusRecordingWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *statusRecordingWriter) WriteHeader(status int) {
+	w.statuses = append(w.statuses, status)
+	w.headers = append(w.headers, w.header.Clone())
+}
+
+func (w *statusRecordingWriter) Write(body []byte) (int, error) {
+	return len(body), nil
+}
+
+func TestWrapPaidEarlyHintsKeepPrivateAndReceiptOnFinalResponse(t *testing.T) {
+	cases := []struct {
+		name             string
+		handler          http.HandlerFunc
+		wantStatus       int
+		wantBody         string
+		wantCacheControl string
+	}{
+		{
+			name: "explicit final status after early hints",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(HeaderPaymentResponse, "forged")
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set(HeaderPaymentResponse, "forged")
+				w.Header().Set(HeaderPaymentRequired, "forged")
+				w.Header().Set("Cache-Control", "public, max-age=3600")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte("paid secret"))
+			}),
+			wantStatus:       http.StatusCreated,
+			wantBody:         "paid secret",
+			wantCacheControl: "public, max-age=3600, private",
+		},
+		{
+			name: "implicit write after early hint",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set("Cache-Control", "public, max-age=60")
+				_, _ = io.WriteString(w, "paid secret")
+			}),
+			wantStatus:       http.StatusOK,
+			wantBody:         "paid secret",
+			wantCacheControl: "public, max-age=60, private",
+		},
+		{
+			name: "flush after early hint",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set("Cache-Control", "public")
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, "paid secret")
+			}),
+			wantStatus:       http.StatusOK,
+			wantBody:         "paid secret",
+			wantCacheControl: "public, private",
+		},
+		{
+			name: "return after early hint without writing",
+			handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set("Cache-Control", "public, max-age=3600")
+				w.Header().Set(HeaderPaymentResponse, "forged")
+			}),
+			wantStatus:       http.StatusOK,
+			wantBody:         "",
+			wantCacheControl: "public, max-age=3600, private",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gate, _ := newTestGate(t, nil)
+			status, header, body := doPaidRequest(t, gate.Wrap(tc.handler))
+
+			require.Equal(t, tc.wantStatus, status)
+			require.Equal(t, tc.wantBody, body)
+			require.Equal(t, tc.wantCacheControl, header.Get("Cache-Control"))
+			require.Equal(t, []string{expectedReceipt(t)}, header.Values(HeaderPaymentResponse))
+			require.Equal(t, []string{expectedReceipt(t)}, header.Values(HeaderXPaymentResponse))
+			require.Empty(t, header.Values(HeaderPaymentRequired))
+		})
+	}
+}
+
+func TestWrapPaidSwitchingProtocolsFinalizesExactlyOnce(t *testing.T) {
+	gate, _ := newTestGate(t, nil)
+	handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(HeaderPaymentResponse, "forged")
+		w.Header().Set(HeaderPaymentRequired, "forged")
+		w.Header().Set("Cache-Control", "public")
+		w.WriteHeader(http.StatusSwitchingProtocols)
+		w.WriteHeader(http.StatusOK)
+	}))
+	writer := newStatusRecordingWriter()
+	handler.ServeHTTP(writer, paidRequest(t, v2Payload()))
+
+	require.Equal(t, []int{http.StatusSwitchingProtocols}, writer.statuses)
+	require.Len(t, writer.headers, 1)
+	recorded := writer.headers[0]
+	require.Equal(t, []string{expectedReceipt(t)}, recorded.Values(HeaderPaymentResponse))
+	require.Equal(t, []string{expectedReceipt(t)}, recorded.Values(HeaderXPaymentResponse))
+	require.Equal(t, "public, private", recorded.Get("Cache-Control"))
+	require.Empty(t, recorded.Values(HeaderPaymentRequired))
+}
+
+func TestWrapPaidSecondFinalWriteHeaderIsIgnored(t *testing.T) {
+	gate, _ := newTestGate(t, nil)
+	handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "public")
+		w.Header().Set(HeaderPaymentResponse, "forged")
+		w.WriteHeader(http.StatusCreated)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("created"))
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, paidRequest(t, v2Payload()))
+
+	require.Equal(t, http.StatusCreated, rec.Code)
+	require.Equal(t, "created", rec.Body.String())
+	require.Equal(t, "public, private", rec.Header().Get("Cache-Control"))
+	require.Equal(t, expectedReceipt(t), rec.Header().Get(HeaderPaymentResponse))
+	require.Equal(t, expectedReceipt(t), rec.Header().Get(HeaderXPaymentResponse))
+	require.Empty(t, rec.Header().Get(HeaderPaymentRequired))
 }
