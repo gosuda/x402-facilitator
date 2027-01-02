@@ -297,7 +297,7 @@ func TestCompositionLocalSuiAndOptionalHelpersMountOnOrdinaryMux(t *testing.T) {
 		downstream = true
 	})))
 	mux.Handle("/x402/prepare", prepare)
-	mux.Handle("/x402/client.js", suihttp.ClientHandler())
+	mux.Handle("/x402/client.js", x402http.ClientHandler())
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/paid", nil))

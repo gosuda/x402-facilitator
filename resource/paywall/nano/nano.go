@@ -1,17 +1,17 @@
-package paywall
+// Package nano provides the Nano paywall backend.
+package nano
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/gosuda/x402-facilitator/resource/paywall"
 	nanoscheme "github.com/gosuda/x402-facilitator/scheme/nano"
 	nanofacilitator "github.com/gosuda/x402-facilitator/scheme/nano/facilitator"
-	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
 )
 
 // Nano options, set through Config.Options.
@@ -37,11 +37,13 @@ type nanoNetwork struct {
 	claims         *nanofacilitator.FileClaimStore
 }
 
-func newNanoNetwork(name string, cfg Config) (network, error) {
+// Open validates the network and opens its shared payment runtime.
+func Open(cfg paywall.Config) (paywall.Network, error) {
+	name := cfg.Network
 	if nanoscheme.GetNetworkInfo(name) == nil {
 		return nil, fmt.Errorf("unsupported Nano network %q", name)
 	}
-	if err := rejectOptions(cfg.Options, OptionNanoClaimsFile, OptionNanoRequireBinding); err != nil {
+	if err := cfg.CheckOptions(OptionNanoClaimsFile, OptionNanoRequireBinding); err != nil {
 		return nil, err
 	}
 	payTo, err := nanoscheme.CanonicalAddress(cfg.PayTo)
@@ -54,7 +56,7 @@ func newNanoNetwork(name string, cfg Config) (network, error) {
 			return nil, fmt.Errorf("option %q must be true or false", OptionNanoRequireBinding)
 		}
 	}
-	endpoints := compactEndpoints(cfg.Endpoints)
+	endpoints := cfg.Endpoints
 	if len(endpoints) > 0 && len(endpoints) < nanoscheme.MinIndependentEndpoints {
 		return nil, fmt.Errorf("x402 XNO payment requires at least %d independent Nano RPC endpoints", nanoscheme.MinIndependentEndpoints)
 	}
@@ -67,13 +69,13 @@ func newNanoNetwork(name string, cfg Config) (network, error) {
 		opts.Claims = n.claims
 	}
 	if n.facilitator, err = nanofacilitator.NewNanoFacilitatorWithOptions(name, "", "", opts); err != nil {
-		_ = n.close()
+		_ = n.Close()
 		return nil, err
 	}
 	return n, nil
 }
 
-func (n *nanoNetwork) policy(prefix, amount string) (*policy, error) {
+func (n *nanoNetwork) Policy(prefix, amount string) (*paywall.Policy, error) {
 	raw, err := nanoscheme.XNOToRaw(amount)
 	if err != nil {
 		return nil, err
@@ -88,7 +90,7 @@ func (n *nanoNetwork) policy(prefix, amount string) (*policy, error) {
 			return nil, err
 		}
 	}
-	return newPolicy(prefix, requirements(n.network, nanoscheme.AssetXNO, raw, n.payTo, extra), n.facilitator)
+	return paywall.NewPolicy(prefix, paywall.Requirements(n.network, nanoscheme.AssetXNO, raw, n.payTo, extra), n.facilitator)
 }
 
 // nanoBindingOffer is the extra.binding a route publishes: the payer signs
@@ -107,8 +109,6 @@ func nanoBindingOffer(resource string) (map[string]any, error) {
 	}, nil
 }
 
-func (n *nanoNetwork) clientJS() http.Handler { return suihttp.ClientHandler() }
-
-// close releases the claim log. A settle that races it is refused, never
+// Close releases the claim log. A settle that races it is refused, never
 // accepted unrecorded (FileClaimStore.Claim fails closed).
-func (n *nanoNetwork) close() error { return n.claims.Close() }
+func (n *nanoNetwork) Close() error { return n.claims.Close() }

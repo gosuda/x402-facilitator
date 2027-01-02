@@ -6,8 +6,8 @@ import (
 	"math"
 	"testing"
 
+	bcs "github.com/fardream/go-bcs/bcs"
 	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
-	bcs "github.com/iotaledger/bcs-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,8 +15,8 @@ func decodePreparedLeg(t *testing.T, txB64 string) gaslessStablecoinTransactionD
 	t.Helper()
 	txBytes, err := base64.StdEncoding.DecodeString(txB64)
 	require.NoError(t, err)
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
-	require.NoError(t, err)
+	var txData gaslessStablecoinTransactionData
+	require.NoError(t, bcs.UnmarshalAll(txBytes, &txData))
 	require.NotNil(t, txData.V1)
 	return txData
 }

@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	bcs "github.com/iotaledger/bcs-go"
+	bcs "github.com/fardream/go-bcs/bcs"
 	"github.com/stretchr/testify/require"
 )
 

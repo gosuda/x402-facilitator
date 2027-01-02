@@ -1,17 +1,19 @@
 package sui
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcutil/base58"
-	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
-	bcs "github.com/iotaledger/bcs-go"
+	bcs "github.com/fardream/go-bcs/bcs"
+	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/wire"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -31,32 +33,6 @@ const (
 	CommandKindMakeMoveVec     = "MakeMoveVec"
 	CommandKindUpgrade         = "Upgrade"
 )
-
-func init() {
-	bcs.AddCustomEncoder(func(e *bcs.Encoder, d Digest) error {
-		if len(d) != digestLength {
-			return fmt.Errorf("digest must be %d bytes, got %d", digestLength, len(d))
-		}
-		e.WriteLen(len(d))
-		_, err := e.Write(d)
-		return err
-	})
-	bcs.AddCustomDecoder(func(d *bcs.Decoder, digest *Digest) error {
-		length := d.ReadLen()
-		if err := d.Err(); err != nil {
-			return err
-		}
-		if length != digestLength {
-			return fmt.Errorf("digest must be %d bytes, got %d", digestLength, length)
-		}
-		raw, err := d.ReadN(length)
-		if err != nil {
-			return err
-		}
-		*digest = append((*digest)[:0], raw...)
-		return nil
-	})
-}
 
 type Address [addressLength]byte
 
@@ -103,6 +79,32 @@ func (a *Address) UnmarshalJSON(data []byte) error {
 }
 
 type Digest []byte
+
+// MarshalBCS writes a Sui digest as a fixed-length byte vector.
+func (d Digest) MarshalBCS() ([]byte, error) {
+	if len(d) != digestLength {
+		return nil, fmt.Errorf("digest must be %d bytes, got %d", digestLength, len(d))
+	}
+	return append([]byte{digestLength}, d...), nil
+}
+
+// UnmarshalBCS validates the canonical one-byte length before reading the digest.
+func (d *Digest) UnmarshalBCS(r io.Reader) (int, error) {
+	var size [1]byte
+	n, err := io.ReadFull(r, size[:])
+	if err != nil {
+		return n, err
+	}
+	if size[0] != digestLength {
+		return n, fmt.Errorf("digest must be %d bytes, got %d", digestLength, size[0])
+	}
+	raw := make(Digest, digestLength)
+	m, err := io.ReadFull(r, raw)
+	if err == nil {
+		*d = raw
+	}
+	return n + m, err
+}
 
 func ParseDigest(value string) (Digest, error) {
 	return parseDigest(value)
@@ -460,11 +462,28 @@ func (r DryRunTransactionBlock) BalanceDelta(owner string, coinType string) *big
 	return total
 }
 
+func decodeTransaction(raw []byte) (*gaslessStablecoinTransactionData, error) {
+	var data gaslessStablecoinTransactionData
+	if err := bcs.UnmarshalAll(raw, &data); err != nil {
+		return nil, err
+	}
+	// The decoder treats any nonzero option tag as present. Sui requires
+	// canonical BCS, including 0/1 tags for expiration bounds and type options.
+	canonical, err := bcs.Marshal(&data)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(raw, canonical) {
+		return nil, errors.New("non-canonical transaction data")
+	}
+	return &data, nil
+}
+
 func TransactionSender(txBytes []byte) (string, error) {
 	if len(txBytes) == 0 {
 		return "", ErrEmptyTransaction
 	}
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
+	txData, err := decodeTransaction(txBytes)
 	if err != nil {
 		return "", fmt.Errorf("invalid transaction data: %w", err)
 	}
@@ -554,7 +573,7 @@ func transactionEffectsFromGRPC(effects *rpcv2.TransactionEffects) TransactionEf
 		if err := status.GetError(); err != nil {
 			description := strings.TrimSpace(err.GetDescription())
 			if description == "" {
-				description = err.String()
+				description = "Sui transaction execution failed"
 			}
 			result.Status.Error = &description
 		}
@@ -704,7 +723,7 @@ func ownedCoinObjectFromGRPC(object *rpcv2.Object, expectedCoinType string) (Own
 }
 
 func transactionBlockDataFromBytes(txBytes []byte) (*TransactionBlockData, error) {
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
+	txData, err := decodeTransaction(txBytes)
 	if err != nil {
 		return nil, fmt.Errorf("invalid transaction data: %w", err)
 	}
@@ -712,30 +731,6 @@ func transactionBlockDataFromBytes(txBytes []byte) (*TransactionBlockData, error
 		return nil, errors.New("transaction missing V1 data")
 	}
 	return transactionBlockDataFromV1(txData.V1), nil
-}
-
-func transactionBlockDataFromGRPC(transaction *rpcv2.Transaction) *TransactionBlockData {
-	if transaction == nil {
-		return nil
-	}
-	if bcsData := transaction.GetBcs(); bcsData != nil && len(bcsData.GetValue()) > 0 {
-		if data, err := transactionBlockDataFromBytes(bcsData.GetValue()); err == nil {
-			return data
-		}
-	}
-	sender := strings.TrimSpace(transaction.GetSender())
-	var parsedSender *Address
-	if sender != "" {
-		if address, err := ParseAddress(sender); err == nil {
-			parsedSender = &address
-		}
-	}
-	return &TransactionBlockData{
-		MessageVersion: "v1",
-		Sender:         parsedSender,
-		Transaction:    transactionKindFromGRPC(transaction.GetKind()),
-		GasData:        gasDataFromGRPC(transaction.GetGasPayment()),
-	}
 }
 
 func transactionBlockDataFromV1(v1 *gaslessStablecoinTransactionDataV1) *TransactionBlockData {
@@ -755,24 +750,6 @@ func transactionKindFromProgrammable(programmable *gaslessStablecoinProgrammable
 	commands := make([]json.RawMessage, 0, len(programmable.Commands))
 	for _, command := range programmable.Commands {
 		commands = append(commands, commandRawMessage(command))
-	}
-	return &TransactionKind{
-		Kind:     TransactionKindProgrammable,
-		Commands: commands,
-	}
-}
-
-func transactionKindFromGRPC(kind *rpcv2.TransactionKind) *TransactionKind {
-	if kind == nil {
-		return nil
-	}
-	programmable := kind.GetProgrammableTransaction()
-	if programmable == nil {
-		return &TransactionKind{Kind: kind.GetKind().String()}
-	}
-	commands := make([]json.RawMessage, 0, len(programmable.GetCommands()))
-	for _, command := range programmable.GetCommands() {
-		commands = append(commands, commandRawMessageFromGRPC(command))
 	}
 	return &TransactionKind{
 		Kind:     TransactionKindProgrammable,
@@ -816,38 +793,6 @@ func commandRawMessage(command Command) json.RawMessage {
 	return raw
 }
 
-func commandRawMessageFromGRPC(command *rpcv2.Command) json.RawMessage {
-	var value map[string]interface{}
-	switch {
-	case command.GetMoveCall() != nil:
-		moveCall := command.GetMoveCall()
-		value = map[string]interface{}{
-			CommandKindMoveCall: map[string]interface{}{
-				"package":        moveCall.GetPackage(),
-				"module":         moveCall.GetModule(),
-				"function":       moveCall.GetFunction(),
-				"type_arguments": moveCall.GetTypeArguments(),
-			},
-		}
-	case command.GetTransferObjects() != nil:
-		value = map[string]interface{}{CommandKindTransferObjects: map[string]interface{}{}}
-	case command.GetSplitCoins() != nil:
-		value = map[string]interface{}{CommandKindSplitCoins: map[string]interface{}{}}
-	case command.GetMergeCoins() != nil:
-		value = map[string]interface{}{CommandKindMergeCoins: map[string]interface{}{}}
-	case command.GetPublish() != nil:
-		value = map[string]interface{}{CommandKindPublish: map[string]interface{}{}}
-	case command.GetMakeMoveVector() != nil:
-		value = map[string]interface{}{CommandKindMakeMoveVec: map[string]interface{}{}}
-	case command.GetUpgrade() != nil:
-		value = map[string]interface{}{CommandKindUpgrade: map[string]interface{}{}}
-	default:
-		value = map[string]interface{}{"Unknown": map[string]interface{}{}}
-	}
-	raw, _ := json.Marshal(value)
-	return raw
-}
-
 func gasDataFromBCS(data gaslessStablecoinGasData) *GasData {
 	payment := make([]ObjectRefResult, 0, len(data.Payment))
 	for _, ref := range data.Payment {
@@ -863,30 +808,6 @@ func gasDataFromBCS(data gaslessStablecoinGasData) *GasData {
 		Owner:   &owner,
 		Price:   strconv.FormatUint(data.Price, 10),
 		Budget:  strconv.FormatUint(data.Budget, 10),
-	}
-}
-
-func gasDataFromGRPC(data *rpcv2.GasPayment) *GasData {
-	if data == nil {
-		return nil
-	}
-	payment := make([]ObjectRefResult, 0, len(data.GetObjects()))
-	for _, ref := range data.GetObjects() {
-		if converted := objectRefResult(ref.GetObjectId(), ref.GetVersion(), ref.GetDigest()); converted != nil {
-			payment = append(payment, *converted)
-		}
-	}
-	var owner *Address
-	if rawOwner := strings.TrimSpace(data.GetOwner()); rawOwner != "" {
-		if parsed, err := ParseAddress(rawOwner); err == nil {
-			owner = &parsed
-		}
-	}
-	return &GasData{
-		Payment: payment,
-		Owner:   owner,
-		Price:   strconv.FormatUint(data.GetPrice(), 10),
-		Budget:  strconv.FormatUint(data.GetBudget(), 10),
 	}
 }
 
@@ -1383,7 +1304,7 @@ type Publish struct {
 }
 
 type MakeMoveVec struct {
-	Type     bcs.Option[TypeTag]
+	Type     *TypeTag `bcs:"optional"`
 	Elements []Argument
 }
 
