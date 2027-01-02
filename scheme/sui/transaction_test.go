@@ -2,14 +2,15 @@ package sui
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"strings"
 	"testing"
 
+	bcs "github.com/fardream/go-bcs/bcs"
 	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
-	bcs "github.com/iotaledger/bcs-go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -27,9 +28,13 @@ func TestBuildGaslessStablecoinTransferTransactionUsesTestnetUSDC(t *testing.T) 
 		Expiration: testValidDuringExpiration(t),
 	})
 	require.NoError(t, err)
+	// Wire fixture from the original BCS encoder, including expiration options.
+	require.Equal(t, "a8a7561edf03b877b84f6632dc014cc82d7c84f80daf7e5a7537945c0d8067f9", fmt.Sprintf("%x", sha256.Sum256(txBytes)))
+	_, err = TransactionSender(append(txBytes, 0))
+	require.Error(t, err)
 
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
-	require.NoError(t, err)
+	var txData gaslessStablecoinTransactionData
+	require.NoError(t, bcs.UnmarshalAll(txBytes, &txData))
 	require.NotNil(t, txData.V1)
 
 	programmable := txData.V1.Kind.ProgrammableTransaction
@@ -77,9 +82,11 @@ func TestBuildCoinObjectsToAddressBalanceTransferTransactionUsesAllObjects(t *te
 		Expiration:  testValidDuringExpiration(t),
 	})
 	require.NoError(t, err)
+	// Wire fixture covering both object references and length-prefixed digests.
+	require.Equal(t, "aa8a99e1cb473a074e406e7281b1da127e5b8843f3fe05c8ebf59c048b4007c3", fmt.Sprintf("%x", sha256.Sum256(txBytes)))
 
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
-	require.NoError(t, err)
+	var txData gaslessStablecoinTransactionData
+	require.NoError(t, bcs.UnmarshalAll(txBytes, &txData))
 	require.NotNil(t, txData.V1)
 	require.Equal(t, NormalizeAddress("0x123"), txData.V1.Sender.String())
 
@@ -509,8 +516,8 @@ func TestBuildGaslessStablecoinTransferTransactionUsesFundsWithdrawal(t *testing
 	require.NoError(t, err)
 	require.NotEmpty(t, digest)
 
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
-	require.NoError(t, err)
+	var txData gaslessStablecoinTransactionData
+	require.NoError(t, bcs.UnmarshalAll(txBytes, &txData))
 	require.NotNil(t, txData.V1)
 	require.Equal(t, NormalizeAddress("0x123"), txData.V1.Sender.String())
 	require.Empty(t, txData.V1.GasData.Payment)

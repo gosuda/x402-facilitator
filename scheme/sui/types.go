@@ -1,17 +1,19 @@
 package sui
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcutil/base58"
+	bcs "github.com/fardream/go-bcs/bcs"
 	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
-	bcs "github.com/iotaledger/bcs-go"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -31,32 +33,6 @@ const (
 	CommandKindMakeMoveVec     = "MakeMoveVec"
 	CommandKindUpgrade         = "Upgrade"
 )
-
-func init() {
-	bcs.AddCustomEncoder(func(e *bcs.Encoder, d Digest) error {
-		if len(d) != digestLength {
-			return fmt.Errorf("digest must be %d bytes, got %d", digestLength, len(d))
-		}
-		e.WriteLen(len(d))
-		_, err := e.Write(d)
-		return err
-	})
-	bcs.AddCustomDecoder(func(d *bcs.Decoder, digest *Digest) error {
-		length := d.ReadLen()
-		if err := d.Err(); err != nil {
-			return err
-		}
-		if length != digestLength {
-			return fmt.Errorf("digest must be %d bytes, got %d", digestLength, length)
-		}
-		raw, err := d.ReadN(length)
-		if err != nil {
-			return err
-		}
-		*digest = append((*digest)[:0], raw...)
-		return nil
-	})
-}
 
 type Address [addressLength]byte
 
@@ -103,6 +79,32 @@ func (a *Address) UnmarshalJSON(data []byte) error {
 }
 
 type Digest []byte
+
+// MarshalBCS writes a Sui digest as a fixed-length byte vector.
+func (d Digest) MarshalBCS() ([]byte, error) {
+	if len(d) != digestLength {
+		return nil, fmt.Errorf("digest must be %d bytes, got %d", digestLength, len(d))
+	}
+	return append([]byte{digestLength}, d...), nil
+}
+
+// UnmarshalBCS validates the canonical one-byte length before reading the digest.
+func (d *Digest) UnmarshalBCS(r io.Reader) (int, error) {
+	var size [1]byte
+	n, err := io.ReadFull(r, size[:])
+	if err != nil {
+		return n, err
+	}
+	if size[0] != digestLength {
+		return n, fmt.Errorf("digest must be %d bytes, got %d", digestLength, size[0])
+	}
+	raw := make(Digest, digestLength)
+	m, err := io.ReadFull(r, raw)
+	if err == nil {
+		*d = raw
+	}
+	return n + m, err
+}
 
 func ParseDigest(value string) (Digest, error) {
 	return parseDigest(value)
@@ -460,11 +462,28 @@ func (r DryRunTransactionBlock) BalanceDelta(owner string, coinType string) *big
 	return total
 }
 
+func decodeTransaction(raw []byte) (*gaslessStablecoinTransactionData, error) {
+	var data gaslessStablecoinTransactionData
+	if err := bcs.UnmarshalAll(raw, &data); err != nil {
+		return nil, err
+	}
+	// The decoder treats any nonzero option tag as present. Sui requires
+	// canonical BCS, including 0/1 tags for expiration bounds and type options.
+	canonical, err := bcs.Marshal(&data)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(raw, canonical) {
+		return nil, errors.New("non-canonical transaction data")
+	}
+	return &data, nil
+}
+
 func TransactionSender(txBytes []byte) (string, error) {
 	if len(txBytes) == 0 {
 		return "", ErrEmptyTransaction
 	}
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
+	txData, err := decodeTransaction(txBytes)
 	if err != nil {
 		return "", fmt.Errorf("invalid transaction data: %w", err)
 	}
@@ -704,7 +723,7 @@ func ownedCoinObjectFromGRPC(object *rpcv2.Object, expectedCoinType string) (Own
 }
 
 func transactionBlockDataFromBytes(txBytes []byte) (*TransactionBlockData, error) {
-	txData, err := bcs.Unmarshal[gaslessStablecoinTransactionData](txBytes)
+	txData, err := decodeTransaction(txBytes)
 	if err != nil {
 		return nil, fmt.Errorf("invalid transaction data: %w", err)
 	}
@@ -1383,7 +1402,7 @@ type Publish struct {
 }
 
 type MakeMoveVec struct {
-	Type     bcs.Option[TypeTag]
+	Type     *TypeTag `bcs:"optional"`
 	Elements []Argument
 }
 
