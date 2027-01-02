@@ -369,6 +369,8 @@ func TestPrepareHandlerUnconfirmedBalanceIsBadGateway(t *testing.T) {
 		{Balance: &rpcv2.Balance{Balance: testPtr(uint64(0))}},
 		{Balance: &rpcv2.Balance{CoinType: testPtr(sui.TestnetUSDCType), Balance: testPtr(uint64(10000)),
 			AddressBalance: testPtr(uint64(1)), CoinBalance: testPtr(uint64(2))}},
+		{Balance: &rpcv2.Balance{CoinType: testPtr(sui.USDCType), Balance: testPtr(uint64(3)),
+			AddressBalance: testPtr(uint64(1)), CoinBalance: testPtr(uint64(2))}},
 	} {
 		server := &suiLedgerGRPCTestServer{
 			getBalance: func(context.Context, *rpcv2.GetBalanceRequest) (*rpcv2.GetBalanceResponse, error) {

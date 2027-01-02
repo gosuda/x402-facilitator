@@ -1,4 +1,4 @@
-package suihttp
+package x402http
 
 import (
 	_ "embed"

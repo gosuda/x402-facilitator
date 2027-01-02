@@ -215,7 +215,7 @@ func (g *Gate) Wrap(next http.Handler) http.Handler {
 		StripPaymentHeaders(forwarded.Header)
 		response := &gateResponseWriter{ResponseWriter: w, receipt: receipt}
 		next.ServeHTTP(response, forwarded)
-		if !response.wroteHeader {
+		if !response.wroteFinalHeader {
 			response.WriteHeader(http.StatusOK)
 		}
 	})
@@ -378,20 +378,25 @@ func (g *Gate) write402(w http.ResponseWriter, reason string, receipt string) {
 // headers written by the downstream handler.
 type gateResponseWriter struct {
 	http.ResponseWriter
-	receipt     string
-	wroteHeader bool
+	receipt          string
+	wroteFinalHeader bool
 }
 
 func (w *gateResponseWriter) WriteHeader(status int) {
-	if w.wroteHeader {
+	if w.wroteFinalHeader {
 		return
 	}
-	w.wroteHeader = true
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		StripPaymentHeaders(w.Header())
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
 	StripPaymentHeaders(w.Header())
 	if w.receipt != "" {
 		setPaymentResponseHeaders(w.Header(), w.receipt)
 		mergeCachePrivate(w.Header())
 	}
+	w.wroteFinalHeader = true
 	w.ResponseWriter.WriteHeader(status)
 }
 
@@ -414,14 +419,14 @@ func mergeCachePrivate(header http.Header) {
 }
 
 func (w *gateResponseWriter) Write(body []byte) (int, error) {
-	if !w.wroteHeader {
+	if !w.wroteFinalHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.ResponseWriter.Write(body)
 }
 
 func (w *gateResponseWriter) Flush() {
-	if !w.wroteHeader {
+	if !w.wroteFinalHeader {
 		w.WriteHeader(http.StatusOK)
 	}
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {

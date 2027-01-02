@@ -58,7 +58,7 @@ if err != nil {
 	return err
 }
 mux.Handle("/x402/prepare", prepareHandler)
-mux.Handle("/x402/client.js", suihttp.ClientHandler())
+mux.Handle("/x402/client.js", x402http.ClientHandler())
 ```
 
 As a remote alternative, use `client.NewClient("https://facilitator.example")` from `api/client` (`github.com/gosuda/x402-facilitator/api/client`) and pass it directly as `Facilitator: remote` to the same `x402http.New` call, with no adapter:
@@ -102,6 +102,24 @@ mainnet, `eip155:42161` for Arbitrum One). The `exact` scheme supports
 both EIP-3009 `transferWithAuthorization` and Permit2
 `PermitWitnessTransferFrom` payloads on EVM chains; see the `--method`
 flag on `x402-client` to pick between them.
+
+**EVM settlement confirmation.** EVM settlement for both EIP-3009 and
+Permit2 reports success only after the broadcast transaction is mined,
+with a receipt whose hash matches the broadcast hash, that carries mined
+block metadata (block number and block hash), and whose status is
+successful, all confirmed before the settlement deadline; the deadline is
+the caller's context deadline when sooner, capped at 120 seconds. A mined
+receipt with unsuccessful status is the only `transaction_failed` outcome.
+Every other unconfirmed outcome (still pending, dropped or never mined,
+receipt lookup errors, receipt hash or block-metadata mismatch, and
+context cancellation or deadline including expiry while a receipt
+response is in flight) returns `success: false` with
+`errorReason: "transaction_pending"` and always retains the broadcast
+transaction hash in `transaction`, so callers can reconcile by hash
+instead of paying again, and the facilitator never resubmits
+automatically. The upfront `resource/http` gate therefore runs the paid
+handler only on confirmed success, and answers pending or failed
+settlements with the 402 challenge carrying the settlement receipt.
 
 ### Casper
 
@@ -188,10 +206,24 @@ with their own Sui runtime, and the stablecoin amount conversion helpers
 (`StablecoinAmountToAtomic` / `FormatStablecoinAtomicAmount`) convert
 between human amounts and atomic units using the decimals registered per
 network. `scheme/sui/http` (package `suihttp`) is the Sui x402 prepare
-HTTP handler and browser client for that flow: `NewPrepareHandler` serves
+HTTP handler for that flow: `NewPrepareHandler` serves
 one fixed contract, while applications routing a shared prepare endpoint
 over multiple paid contracts build a `Preparer` per contract
 (`NewPreparer`) and call `WritePrepare` after their own route selection.
+
+The Sui client uses unary gRPC over Go's HTTP/2 transport. It supports the
+eight calls used for payment preparation, simulation, signature verification,
+submission and lookup, not streaming or compressed messages. Read operations
+can fail over to another endpoint. Once a transaction may have been submitted,
+the client does not send it to another node on an ambiguous response. The
+facilitator looks it up by digest instead.
+
+`scheme/sui.Client` callers need no import changes. Direct callers of
+`scheme/sui/grpc.GRPCClient` now use the projected types from
+`scheme/sui/grpc/wire` instead of the full generated protobuf types. The
+full Sui bindings remain the schema source and the reference server for tests,
+not a runtime dependency of the payment client. After updating those bindings,
+run `go generate ./scheme/sui/grpc/wire` and `go test ./scheme/sui/...`.
 
 ## Resource server (HTTP integration)
 
@@ -272,17 +304,34 @@ to a separate facilitator deployment.
 
 ### Configuration-driven routes (`resource/paywall`)
 
+Choose which payment code to link by passing an opener as the first argument
+of `paywall.New`. To migrate an existing multi-network application such as Portal,
+import `github.com/gosuda/x402-facilitator/resource/paywall/all` and change
+`paywall.New(cfg, routes)` to `paywall.New(all.Open, cfg, routes)`. For a smaller
+single-network-family binary, import only `resource/paywall/nano`, `casper` or `sui`
+instead of `all` and pass `nano.Open`, `casper.Open` or `sui.Open`. Set the network
+explicitly for Nano or Casper: an empty network still selects Sui. A paid route
+on an unsupported network fails construction. A runtime flag alone cannot remove
+compiled dependencies. The shared browser handler moved from `suihttp.ClientHandler`
+to `x402http.ClientHandler`; Nano option constants now live in the Nano backend.
+
 Applications that take the payment network as configuration rather than code
 (a tunnel, a reverse proxy) use `resource/paywall`. It builds one `Gate` per
 paid route prefix from a CAIP-2 network, a pay-to address and a human amount,
 and wraps the application's existing router once:
 
 ```go
-pw, err := paywall.New(paywall.Config{
+import (
+ "github.com/gosuda/x402-facilitator/resource/paywall"
+ "github.com/gosuda/x402-facilitator/resource/paywall/all"
+ "github.com/gosuda/x402-facilitator/resource/paywall/nano"
+)
+
+pw, err := paywall.New(all.Open, paywall.Config{
 	Network:   "nano:mainnet",
 	PayTo:     "nano_...",
 	Endpoints: []string{"https://rpc.nano.to", "https://rainstorm.city/api"},
-	Options:   map[string]string{paywall.OptionNanoClaimsFile: "/var/lib/app/claims.jsonl"},
+	Options:   map[string]string{nano.OptionNanoClaimsFile: "/var/lib/app/claims.jsonl"},
 }, []paywall.Route{
 	{Prefix: "/paid", Amount: "0.01", Methods: []string{"GET"}},
 	{Prefix: "/"}, // unpaid routes are listed too, so a longer free prefix shadows a paid one
@@ -298,7 +347,7 @@ Requests are matched to the longest route prefix on path segment boundaries
 after the path is cleaned (`paywall.CleanPath`); only a paid route and method
 must pay. When any route is paid, the paywall also serves `/x402/prepare`
 (Sui: unsigned transactions to sign; other networks: the route's 402) and
-`/x402/client.js`. The application never names a chain: conversion,
+`/x402/client.js`. With `all.Open`, the application selects the network at runtime: conversion,
 validation, facilitator construction and network options are owned here.
 
 | Network | `Asset` | `Endpoints` | `Options` |

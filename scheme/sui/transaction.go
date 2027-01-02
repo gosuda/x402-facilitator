@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	bcs "github.com/iotaledger/bcs-go"
+	bcs "github.com/fardream/go-bcs/bcs"
 )
 
 func BuildGaslessStablecoinTransferTransaction(ctx context.Context, transfer GaslessStablecoinTransfer) ([]byte, error) {

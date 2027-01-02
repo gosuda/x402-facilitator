@@ -1,10 +1,11 @@
-package paywall
+// Package sui provides the Sui paywall backend.
+package sui
 
 import (
 	"errors"
 	"fmt"
-	"net/http"
 
+	"github.com/gosuda/x402-facilitator/resource/paywall"
 	suischeme "github.com/gosuda/x402-facilitator/scheme/sui"
 	suifacilitator "github.com/gosuda/x402-facilitator/scheme/sui/facilitator"
 	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
@@ -17,7 +18,7 @@ const (
 )
 
 // suiNetwork pays in gasless USDC and serves the unsigned-transaction
-// prepare flow and its browser client.
+// prepare flow for paid routes.
 type suiNetwork struct {
 	network     string
 	asset       string
@@ -26,11 +27,13 @@ type suiNetwork struct {
 	facilitator *suifacilitator.SuiFacilitator
 }
 
-func newSuiNetwork(name string, cfg Config) (network, error) {
+// Open validates the network and opens its shared payment runtime.
+func Open(cfg paywall.Config) (paywall.Network, error) {
+	name := cfg.Network
 	if name != suiMainnet && name != suiTestnet {
 		return nil, fmt.Errorf("unsupported Sui network %q", name)
 	}
-	if err := rejectOptions(cfg.Options); err != nil {
+	if err := cfg.CheckOptions(); err != nil {
 		return nil, err
 	}
 	asset, ok := suischeme.GetGaslessStablecoinType(name, suiAsset)
@@ -41,7 +44,7 @@ func newSuiNetwork(name string, cfg Config) (network, error) {
 	if payTo == "" {
 		return nil, errors.New("x402 USDC payment requires a Sui pay-to address")
 	}
-	endpoints := compactEndpoints(cfg.Endpoints)
+	endpoints := cfg.Endpoints
 	rpcURL := ""
 	if len(endpoints) > 0 {
 		rpcURL = endpoints[0]
@@ -55,32 +58,30 @@ func newSuiNetwork(name string, cfg Config) (network, error) {
 	return &suiNetwork{network: name, asset: asset, payTo: payTo, endpoints: endpoints, facilitator: facilitator}, nil
 }
 
-func (n *suiNetwork) policy(prefix, amount string) (*policy, error) {
+func (n *suiNetwork) Policy(prefix, amount string) (*paywall.Policy, error) {
 	atomic, err := suischeme.StablecoinAmountToAtomic(n.network, suiAsset, amount)
 	if err != nil {
 		return nil, err
 	}
-	req := requirements(n.network, n.asset, atomic, n.payTo, map[string]any{
+	req := paywall.Requirements(n.network, n.asset, atomic, n.payTo, map[string]any{
 		"asset":               suiAsset,
 		"assetTransferMethod": "sui-gasless-stablecoin-address-balance",
 	})
-	pol, err := newPolicy(prefix, req, n.facilitator)
+	pol, err := paywall.NewPolicy(prefix, req, n.facilitator)
 	if err != nil {
 		return nil, err
 	}
 	preparer, err := suihttp.NewPreparer(suihttp.Config{
 		Requirements:     req,
 		ResourcePath:     prefix,
-		ResourceMimeType: resourceMimeType,
+		ResourceMimeType: paywall.ResourceMimeType,
 		Endpoints:        n.endpoints,
 	})
 	if err != nil {
 		return nil, err
 	}
-	pol.prepare = preparer.WritePrepare
+	pol.Prepare = preparer.WritePrepare
 	return pol, nil
 }
 
-func (n *suiNetwork) clientJS() http.Handler { return suihttp.ClientHandler() }
-
-func (n *suiNetwork) close() error { return n.facilitator.Close() }
+func (n *suiNetwork) Close() error { return n.facilitator.Close() }
