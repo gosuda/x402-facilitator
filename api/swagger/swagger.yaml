@@ -8,57 +8,49 @@ definitions:
       accepted:
         allOf:
         - $ref: '#/definitions/types.PaymentRequirements'
-        description: |-
-          Accepted echoes the PaymentRequirements the client is paying
-          against. Facilitators read scheme/network from here.
+        description: The PaymentRequirements the client is paying against
       extensions:
         additionalProperties: true
-        description: Extensions carries protocol extension data. Optional.
+        description: Protocol extension data (optional)
         type: object
       payload:
         additionalProperties: true
-        description: |-
-          Payload is the scheme-specific payment material (e.g. an EIP-3009
-          authorization + signature). Its shape depends on Accepted.Scheme.
+        description: Scheme-specific payment material (e.g., an EIP-3009 authorization
+          + signature)
         type: object
       resource:
         allOf:
         - $ref: '#/definitions/types.ResourceInfo'
-        description: Resource describes the resource being paid for. Optional.
+        description: Resource describes the resource being paid for (optional)
       x402Version:
-        description: X402Version is the protocol version (always 2 for v2 payloads).
+        description: Version of the x402 payment protocol
         type: integer
     type: object
   types.PaymentRequirements:
     properties:
       amount:
-        description: |-
-          Amount required to pay for the resource in atomic units, as a
-          decimal string. This replaces the v1 field "maxAmountRequired".
+        description: Amount required to pay for the resource in atomic units, as a
+          decimal string
         type: string
       asset:
         description: Asset is the token contract address (EVM) or mint (SVM) being
-          paid.
+          paid
         type: string
       extra:
         additionalProperties: true
-        description: |-
-          Extra carries scheme-specific metadata (e.g. the EIP-712 domain
-          name and version for EIP-3009).
+        description: Scheme-specific metadata (e.g., EIP-712 domain name and version)
         type: object
       maxTimeoutSeconds:
-        description: |-
-          MaxTimeoutSeconds is the maximum time the resource server will
-          wait for the payment to be facilitated.
+        description: Maximum time in seconds for the resource server to respond
         type: integer
       network:
-        description: Network in CAIP-2 format (e.g. "eip155:84532").
+        description: Network in CAIP-2 format (e.g., "eip155:84532")
         type: string
       payTo:
-        description: PayTo is the address that receives the payment.
+        description: Address to pay value to
         type: string
       scheme:
-        description: Scheme of the payment protocol to use (e.g. "exact").
+        description: Scheme of the payment protocol to use (e.g., "exact")
         type: string
     type: object
   types.PaymentSettleRequest:
@@ -71,28 +63,23 @@ definitions:
   types.PaymentSettleResponse:
     properties:
       errorMessage:
-        description: ErrorMessage is a human-readable explanation when Success is
-          false.
+        description: Human-readable error message when Success is false
         type: string
       errorReason:
-        description: ErrorReason is a short machine-readable code when Success is
-          false.
+        description: Short machine-readable error code when Success is false
         type: string
       network:
-        description: |-
-          Network is the CAIP-2 network the transaction was submitted to.
-          This replaces the v1 field "networkId".
+        description: Network in CAIP-2 format (replaces the v1 field "networkId")
         type: string
       payer:
-        description: Payer is the address that signed the payment, when recoverable.
+        description: Address that signed the payment, when recoverable
         type: string
       success:
-        description: Success reports whether settlement broadcast was accepted.
+        description: Whether the payment broadcast was accepted
         type: boolean
       transaction:
-        description: |-
-          Transaction is the on-chain transaction hash of the settled payment.
-          This replaces the v1 field "txHash".
+        description: Transaction hash of the settled payment (replaces the v1 field
+          "txHash")
         type: string
     type: object
   types.PaymentVerifyRequest:
@@ -105,20 +92,17 @@ definitions:
   types.PaymentVerifyResponse:
     properties:
       invalidMessage:
-        description: |-
-          InvalidMessage is a human-readable explanation when IsValid is
-          false. Clients may surface this to end users.
+        description: Human-readable explanation when IsValid is false
         type: string
       invalidReason:
-        description: |-
-          InvalidReason is a short machine-readable code (e.g.
-          "insufficient_balance") when IsValid is false.
+        description: Short machine-readable code (e.g., "insufficient_balance") when
+          IsValid is false
         type: string
       isValid:
-        description: IsValid reports whether the payment payload is valid.
+        description: Whether the payment payload is valid
         type: boolean
       payer:
-        description: Payer is the address that signed the payment, when recoverable.
+        description: Address that signed the payment, when recoverable
         type: string
     type: object
   types.ResourceInfo:
@@ -134,29 +118,27 @@ definitions:
     properties:
       extra:
         additionalProperties: true
-        description: Extra carries scheme-specific metadata (e.g. the SVM fee payer).
+        description: Scheme-specific metadata (e.g., SVM fee payer address)
         type: object
       network:
-        description: Network in CAIP-2 format.
+        description: Network in CAIP-2 format
         type: string
       scheme:
-        description: Scheme of the payment protocol (e.g. "exact").
+        description: Scheme of the payment protocol (e.g., "exact")
         type: string
       x402Version:
-        description: X402Version is the protocol version supported for this pair.
+        description: Protocol version supported for this pair
         type: integer
     type: object
   types.SupportedResponse:
     properties:
       extensions:
-        description: |-
-          Extensions lists the x402 protocol extensions this facilitator
-          honours. Empty when no extensions are supported.
+        description: Protocol extensions this facilitator understands
         items:
           type: string
         type: array
       kinds:
-        description: Kinds lists every accepted (scheme, network) pair.
+        description: Accepted (scheme, network) pairs
         items:
           $ref: '#/definitions/types.SupportedKind'
         type: array
@@ -165,11 +147,7 @@ definitions:
           items:
             type: string
           type: array
-        description: |-
-          Signers maps a CAIP-2 family pattern (e.g. "eip155:*") to the
-          addresses this facilitator may use as the sender of settlement
-          transactions on that family. Clients use this to allowlist or
-          audit the facilitator's on-chain footprint.
+        description: CAIP-2 family pattern (e.g., "eip155:*") → fee-payer addresses
         type: object
     type: object
 info:
@@ -201,8 +179,20 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/echo.HTTPError'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
         "500":
           description: Internal Server Error
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
+        "504":
+          description: Gateway Timeout
           schema:
             $ref: '#/definitions/echo.HTTPError'
       summary: Settle payment
@@ -248,8 +238,20 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/echo.HTTPError'
+        "413":
+          description: Request Entity Too Large
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
         "500":
           description: Internal Server Error
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
+        "503":
+          description: Service Unavailable
+          schema:
+            $ref: '#/definitions/echo.HTTPError'
+        "504":
+          description: Gateway Timeout
           schema:
             $ref: '#/definitions/echo.HTTPError'
       summary: Verify payment
