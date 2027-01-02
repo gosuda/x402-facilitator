@@ -2,24 +2,9 @@
 // routes from plain configuration: a CAIP-2 network, a pay-to address, and a
 // human amount per paid route.
 //
-// It is the optional composition layer for applications that take the
-// payment network as configuration instead of code, such as a tunnel or a
-// reverse proxy. The application keeps its own router and wraps it once:
-//
-//	pw, err := paywall.New(cfg, routes)
-//	if err != nil { ... }
-//	defer pw.Close()
-//	handler := pw.Wrap(router)
-//
-// Everything chain-specific stays here and in scheme/<chain>: address and
-// amount conversion, facilitator construction, per-network options, claim
-// storage and its lifecycle, and the payer-facing helper endpoints. The
-// application never names a chain. The per-request protocol (402 challenge,
-// settlement, receipts, header stripping) is resource/http's chain-blind
-// Gate; this package only decides which Gate guards which request.
-//
-// Applications that compose one chain in code should use resource/http and
-// the scheme/<chain> packages directly instead.
+// Pass a chain's Open function to New for a single-backend binary, or
+// all.Open for runtime selection. The backend owns network-specific validation,
+// amount conversion and settlement. The HTTP gate owns the wire protocol.
 package paywall
 
 import (
@@ -50,7 +35,8 @@ const (
 	prepareBodyLimit = 64 << 10
 
 	maxTimeoutSeconds = 60
-	resourceMimeType  = "text/html"
+	// ResourceMimeType is used for both the gate and prepare responses.
+	ResourceMimeType = "text/html"
 )
 
 // Config is the payment contract shared by every paid route.
@@ -96,38 +82,37 @@ type Route struct {
 // Paywall gates the paid routes of one application handler.
 type Paywall struct {
 	routes   []route
-	network  network
+	network  Network
 	clientJS http.Handler
 }
 
 type route struct {
 	prefix  string
 	methods map[string]struct{}
-	policy  *policy
+	policy  *Policy
 }
 
-// policy is the payment of one paid route.
-type policy struct {
+// Policy is the payment of one paid route.
+type Policy struct {
 	prefix       string
 	requirements types.PaymentRequirements
 	gate         *x402http.Gate
-	// prepare serves PreparePath for this route; nil answers with the
+	// Prepare serves PreparePath for this route; nil answers with the
 	// route's 402 challenge.
-	prepare func(w http.ResponseWriter, r *http.Request, sender string)
+	Prepare func(w http.ResponseWriter, r *http.Request, sender string)
 }
 
-// network builds the policies of one CAIP-2 network and owns the runtime
+// Network builds the policies of one CAIP-2 network and owns the runtime
 // they share (facilitator clients, claim stores).
-type network interface {
-	policy(prefix, amount string) (*policy, error)
-	clientJS() http.Handler
-	close() error
+type Network interface {
+	Policy(prefix, amount string) (*Policy, error)
+	Close() error
 }
 
 // New validates cfg and routes and builds the paywall. Every route the
 // application serves should be listed, unpaid ones too: a longer unpaid
 // prefix must shadow a shorter paid one exactly as the router does.
-func New(cfg Config, routes []Route) (*Paywall, error) {
+func New(open func(Config) (Network, error), cfg Config, routes []Route) (*Paywall, error) {
 	p := &Paywall{}
 	seen := make(map[string]struct{}, len(routes))
 	for _, raw := range routes {
@@ -143,13 +128,31 @@ func New(cfg Config, routes []Route) (*Paywall, error) {
 		seen[r.prefix] = struct{}{}
 		if amount != "" {
 			if p.network == nil {
-				if p.network, err = newNetwork(cfg); err != nil {
-					return nil, err
+				cfg.Network = strings.ToLower(strings.TrimSpace(cfg.Network))
+				if cfg.Network == "" {
+					cfg.Network = "sui:mainnet"
+					if cfg.Testnet {
+						cfg.Network = "sui:testnet"
+					}
+				}
+				cfg.Endpoints = compactEndpoints(cfg.Endpoints)
+				if open == nil {
+					return nil, fmt.Errorf("paywall: no backend for %q", cfg.Network)
+				}
+				if p.network, err = open(cfg); err != nil {
+					return nil, fmt.Errorf("paywall: %s: %w", cfg.Network, err)
+				}
+				if p.network == nil {
+					return nil, fmt.Errorf("paywall: no backend for %q", cfg.Network)
 				}
 			}
-			if r.policy, err = p.network.policy(r.prefix, amount); err != nil {
+			if r.policy, err = p.network.Policy(r.prefix, amount); err != nil {
 				_ = p.Close()
 				return nil, fmt.Errorf("paywall: route %q: %w", r.prefix, err)
+			}
+			if r.policy == nil || r.policy.gate == nil {
+				_ = p.Close()
+				return nil, fmt.Errorf("paywall: missing payment gate for %q", r.prefix)
 			}
 		}
 		p.routes = append(p.routes, r)
@@ -159,7 +162,7 @@ func New(cfg Config, routes []Route) (*Paywall, error) {
 			return nil, err
 		}
 	} else {
-		p.clientJS = p.network.clientJS()
+		p.clientJS = x402http.ClientHandler()
 	}
 	slices.SortFunc(p.routes, func(a, b route) int {
 		if len(a.prefix) != len(b.prefix) {
@@ -200,35 +203,6 @@ func parseRoute(raw Route) (route, string, error) {
 	return route{prefix: prefix, methods: methods}, amount, nil
 }
 
-func newNetwork(cfg Config) (network, error) {
-	name := strings.ToLower(strings.TrimSpace(cfg.Network))
-	if name == "" {
-		name = suiMainnet
-		if cfg.Testnet {
-			name = suiTestnet
-		}
-	}
-	namespace, _, _ := strings.Cut(name, ":")
-	var (
-		n   network
-		err error
-	)
-	switch namespace {
-	case "sui":
-		n, err = newSuiNetwork(name, cfg)
-	case "casper":
-		n, err = newCasperNetwork(name, cfg)
-	case "nano":
-		n, err = newNanoNetwork(name, cfg)
-	default:
-		return nil, fmt.Errorf("paywall: unsupported x402 network %q", name)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("paywall: %s: %w", name, err)
-	}
-	return n, nil
-}
-
 // Wrap returns next guarded by the paywall. Requests to a paid route and
 // method must pay before next runs; every other request reaches next
 // unchanged. When any route is paid, PreparePath and ClientPath are served
@@ -260,7 +234,7 @@ func (p *Paywall) Wrap(next http.Handler) http.Handler {
 
 // paidPolicy returns the policy that must be paid for method on the cleaned
 // path, or nil when the request is free.
-func (p *Paywall) paidPolicy(cleanPath, method string) *policy {
+func (p *Paywall) paidPolicy(cleanPath, method string) *Policy {
 	r, ok := p.match(cleanPath)
 	if !ok || r.policy == nil {
 		return nil
@@ -318,8 +292,8 @@ func (p *Paywall) servePrepare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "x402 payment is not enabled for path", http.StatusNotFound)
 		return
 	}
-	if pol.prepare != nil {
-		pol.prepare(w, r, req.Sender)
+	if pol.Prepare != nil {
+		pol.Prepare(w, r, req.Sender)
 		return
 	}
 	pol.writeChallenge(w, r)
@@ -327,7 +301,7 @@ func (p *Paywall) servePrepare(w http.ResponseWriter, r *http.Request) {
 
 // writeChallenge answers a prepare call on a network without a prepare flow
 // with the route's 402 challenge, naming the public URL of the route.
-func (pol *policy) writeChallenge(w http.ResponseWriter, r *http.Request) {
+func (pol *Policy) writeChallenge(w http.ResponseWriter, r *http.Request) {
 	body := struct {
 		X402Version int                         `json:"x402Version"`
 		Error       string                      `json:"error,omitempty"`
@@ -379,7 +353,7 @@ func (p *Paywall) Close() error {
 	if p == nil || p.network == nil {
 		return nil
 	}
-	return p.network.close()
+	return p.network.Close()
 }
 
 // CleanPath is the path form routes are matched on: cleaned, rooted,
@@ -402,9 +376,9 @@ func CleanPath(raw string) string {
 	return clean
 }
 
-// requirements is the common exact-scheme contract of one paid route, in
+// Requirements is the common exact-scheme contract of one paid route, in
 // the upfront flow the gate publishes.
-func requirements(network, asset, amount, payTo string, extra map[string]any) types.PaymentRequirements {
+func Requirements(network, asset, amount, payTo string, extra map[string]any) types.PaymentRequirements {
 	extra["paymentFlow"] = x402http.PaymentFlowUpfront
 	return types.PaymentRequirements{
 		Scheme:            string(types.Exact),
@@ -417,16 +391,17 @@ func requirements(network, asset, amount, payTo string, extra map[string]any) ty
 	}
 }
 
-func newPolicy(prefix string, req types.PaymentRequirements, facilitator x402http.Facilitator) (*policy, error) {
+// NewPolicy constructs the upfront payment gate for a route.
+func NewPolicy(prefix string, req types.PaymentRequirements, facilitator x402http.Facilitator) (*Policy, error) {
 	gate, err := x402http.New(x402http.Config{
 		Requirements: req,
 		Facilitator:  facilitator,
-		Resource:     &types.ResourceInfo{URL: prefix, MimeType: resourceMimeType},
+		Resource:     &types.ResourceInfo{URL: prefix, MimeType: ResourceMimeType},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &policy{prefix: prefix, requirements: req, gate: gate}, nil
+	return &Policy{prefix: prefix, requirements: req, gate: gate}, nil
 }
 
 func compactEndpoints(endpoints []string) []string {
@@ -439,9 +414,9 @@ func compactEndpoints(endpoints []string) []string {
 	return out
 }
 
-// rejectOptions refuses every option key not in known.
-func rejectOptions(options map[string]string, known ...string) error {
-	for key := range options {
+// CheckOptions refuses every option key not understood by this backend.
+func (cfg Config) CheckOptions(known ...string) error {
+	for key := range cfg.Options {
 		if !slices.Contains(known, key) {
 			return fmt.Errorf("unsupported option %q", key)
 		}

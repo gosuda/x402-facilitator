@@ -9,9 +9,8 @@ import (
 	"sync"
 
 	suigrpc "github.com/gosuda/x402-facilitator/scheme/sui/grpc"
-	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
+	rpcv2 "github.com/gosuda/x402-facilitator/scheme/sui/grpc/wire"
 	"github.com/gosuda/x402-facilitator/utils"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 // Client owns Sui endpoint failover, gRPC transport calls, and response conversion.
@@ -126,21 +125,23 @@ func (c *Client) ExecuteTransactionBlock(ctx context.Context, txBytesBase64 stri
 		return nil, ErrEmptySignature
 	}
 
-	var result *ExecuteTransactionBlock
+	// Fail over only before submission. Once the node may have seen the
+	// transaction, let settlement resolve an ambiguous result by digest.
+	var response *rpcv2.ExecuteTransactionResponse
+	var submitErr error
 	if err := c.call(ctx, func(ctx context.Context, endpoint string) error {
-		response, err := c.grpc.ExecuteTransaction(ctx, endpoint, txBytes, signatureBytes)
-		if err != nil {
-			return err
+		response, submitErr = c.grpc.ExecuteTransaction(ctx, endpoint, txBytes, signatureBytes)
+		if errors.Is(submitErr, suigrpc.ErrSubmissionUnknown) {
+			return nil
 		}
-		result, err = executeTransactionBlockFromGRPC(response.GetTransaction())
-		return err
+		return submitErr
 	}); err != nil {
 		return nil, err
 	}
-	if result == nil {
-		return nil, errors.New("missing Sui transaction execution result")
+	if submitErr != nil {
+		return nil, submitErr
 	}
-	return result, nil
+	return executeTransactionBlockFromGRPC(response.GetTransaction())
 }
 
 func (c *Client) GetTransactionBlock(ctx context.Context, digest string) (*ExecuteTransactionBlock, error) {
@@ -348,7 +349,7 @@ func listOwnedCoinObjectsRequest(owner string, coinType string, pageToken []byte
 		PageSize:   ptr(uint32(suiCoinObjectPageLimit)),
 		PageToken:  pageToken,
 		ObjectType: &objectType,
-		ReadMask: &fieldmaskpb.FieldMask{Paths: []string{
+		ReadMask: &rpcv2.FieldMask{Paths: []string{
 			"object_id",
 			"version",
 			"digest",

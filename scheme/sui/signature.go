@@ -19,7 +19,7 @@ import (
 	"github.com/btcsuite/btcutil/bech32"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	secp256k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
-	bcs "github.com/iotaledger/bcs-go"
+	bcs "github.com/fardream/go-bcs/bcs"
 	"golang.org/x/crypto/blake2b"
 )
 
@@ -364,8 +364,8 @@ func verifySerializedMultiSig(ctx context.Context, serialized []byte, txBytes []
 		return "", fmt.Errorf("%w: invalid_length", ErrInvalidSignature)
 	}
 
-	multisig, err := bcs.Unmarshal[multiSig](serialized[1:])
-	if err != nil {
+	var multisig multiSig
+	if err := bcs.UnmarshalAll(serialized[1:], &multisig); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidSignature, err)
 	}
 	if err := validateMultiSigPublicKey(multisig.MultisigPK); err != nil {
@@ -759,8 +759,8 @@ func addressFromSerializedZkLogin(serialized []byte) (string, error) {
 		return "", ErrUnsupportedSignature
 	}
 
-	zkSig, err := bcs.Unmarshal[zkLoginSignature](serialized[1:])
-	if err != nil {
+	var zkSig zkLoginSignature
+	if err := bcs.UnmarshalAll(serialized[1:], &zkSig); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidSignature, err)
 	}
 	issuer, err := extractZkLoginIssuer(zkSig.Inputs.IssBase64Details)

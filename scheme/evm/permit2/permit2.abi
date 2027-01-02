@@ -22,6 +22,7 @@
       { "name": "owner", "type": "address" },
       {
         "name": "witness",
+        "internalType": "struct Witness",
         "type": "tuple",
         "components": [
           { "name": "to", "type": "address" },
