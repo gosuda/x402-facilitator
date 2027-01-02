@@ -103,6 +103,24 @@ both EIP-3009 `transferWithAuthorization` and Permit2
 `PermitWitnessTransferFrom` payloads on EVM chains; see the `--method`
 flag on `x402-client` to pick between them.
 
+**EVM settlement confirmation.** EVM settlement for both EIP-3009 and
+Permit2 reports success only after the broadcast transaction is mined,
+with a receipt whose hash matches the broadcast hash, that carries mined
+block metadata (block number and block hash), and whose status is
+successful, all confirmed before the settlement deadline; the deadline is
+the caller's context deadline when sooner, capped at 120 seconds. A mined
+receipt with unsuccessful status is the only `transaction_failed` outcome.
+Every other unconfirmed outcome (still pending, dropped or never mined,
+receipt lookup errors, receipt hash or block-metadata mismatch, and
+context cancellation or deadline including expiry while a receipt
+response is in flight) returns `success: false` with
+`errorReason: "transaction_pending"` and always retains the broadcast
+transaction hash in `transaction`, so callers can reconcile by hash
+instead of paying again, and the facilitator never resubmits
+automatically. The upfront `resource/http` gate therefore runs the paid
+handler only on confirmed success, and answers pending or failed
+settlements with the 402 challenge carrying the settlement receipt.
+
 ### Casper
 
 Casper is addressed as `casper:casper` (mainnet) and `casper:casper-test`

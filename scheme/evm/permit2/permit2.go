@@ -42,9 +42,15 @@ type Struct0 struct {
 	Amount *big.Int
 }
 
+// Witness is an auto generated low-level Go binding around an user-defined struct.
+type Witness struct {
+	To         common.Address
+	ValidAfter *big.Int
+}
+
 // Permit2MetaData contains all meta data concerning the Permit2 contract.
 var Permit2MetaData = &bind.MetaData{
-	ABI: "[{\"name\":\"settle\",\"type\":\"function\",\"inputs\":[{\"name\":\"permit\",\"type\":\"tuple\",\"components\":[{\"name\":\"permitted\",\"type\":\"tuple\",\"components\":[{\"name\":\"token\",\"type\":\"address\"},{\"name\":\"amount\",\"type\":\"uint256\"}]},{\"name\":\"nonce\",\"type\":\"uint256\"},{\"name\":\"deadline\",\"type\":\"uint256\"}]},{\"name\":\"owner\",\"type\":\"address\"},{\"name\":\"witness\",\"type\":\"tuple\",\"components\":[{\"name\":\"to\",\"type\":\"address\"},{\"name\":\"validAfter\",\"type\":\"uint256\"}]},{\"name\":\"signature\",\"type\":\"bytes\"}],\"outputs\":[],\"stateMutability\":\"nonpayable\"},{\"name\":\"balanceOf\",\"type\":\"function\",\"inputs\":[{\"name\":\"account\",\"type\":\"address\"}],\"outputs\":[{\"name\":\"balance\",\"type\":\"uint256\"}],\"stateMutability\":\"view\"}]",
+	ABI: "[{\"name\":\"settle\",\"type\":\"function\",\"inputs\":[{\"name\":\"permit\",\"type\":\"tuple\",\"components\":[{\"name\":\"permitted\",\"type\":\"tuple\",\"components\":[{\"name\":\"token\",\"type\":\"address\"},{\"name\":\"amount\",\"type\":\"uint256\"}]},{\"name\":\"nonce\",\"type\":\"uint256\"},{\"name\":\"deadline\",\"type\":\"uint256\"}]},{\"name\":\"owner\",\"type\":\"address\"},{\"name\":\"witness\",\"internalType\":\"structWitness\",\"type\":\"tuple\",\"components\":[{\"name\":\"to\",\"type\":\"address\"},{\"name\":\"validAfter\",\"type\":\"uint256\"}]},{\"name\":\"signature\",\"type\":\"bytes\"}],\"outputs\":[],\"stateMutability\":\"nonpayable\"},{\"name\":\"balanceOf\",\"type\":\"function\",\"inputs\":[{\"name\":\"account\",\"type\":\"address\"}],\"outputs\":[{\"name\":\"balance\",\"type\":\"uint256\"}],\"stateMutability\":\"view\"}]",
 }
 
 // Permit2ABI is the input ABI used to generate the binding from.
@@ -227,20 +233,20 @@ func (_Permit2 *Permit2CallerSession) BalanceOf(account common.Address) (*big.In
 // Settle is a paid mutator transaction binding the contract method 0x13cd3b53.
 //
 // Solidity: function settle(((address,uint256),uint256,uint256) permit, address owner, (address,uint256) witness, bytes signature) returns()
-func (_Permit2 *Permit2Transactor) Settle(opts *bind.TransactOpts, permit Struct1, owner common.Address, witness Struct0, signature []byte) (*types.Transaction, error) {
+func (_Permit2 *Permit2Transactor) Settle(opts *bind.TransactOpts, permit Struct1, owner common.Address, witness Witness, signature []byte) (*types.Transaction, error) {
 	return _Permit2.contract.Transact(opts, "settle", permit, owner, witness, signature)
 }
 
 // Settle is a paid mutator transaction binding the contract method 0x13cd3b53.
 //
 // Solidity: function settle(((address,uint256),uint256,uint256) permit, address owner, (address,uint256) witness, bytes signature) returns()
-func (_Permit2 *Permit2Session) Settle(permit Struct1, owner common.Address, witness Struct0, signature []byte) (*types.Transaction, error) {
+func (_Permit2 *Permit2Session) Settle(permit Struct1, owner common.Address, witness Witness, signature []byte) (*types.Transaction, error) {
 	return _Permit2.Contract.Settle(&_Permit2.TransactOpts, permit, owner, witness, signature)
 }
 
 // Settle is a paid mutator transaction binding the contract method 0x13cd3b53.
 //
 // Solidity: function settle(((address,uint256),uint256,uint256) permit, address owner, (address,uint256) witness, bytes signature) returns()
-func (_Permit2 *Permit2TransactorSession) Settle(permit Struct1, owner common.Address, witness Struct0, signature []byte) (*types.Transaction, error) {
+func (_Permit2 *Permit2TransactorSession) Settle(permit Struct1, owner common.Address, witness Witness, signature []byte) (*types.Transaction, error) {
 	return _Permit2.Contract.Settle(&_Permit2.TransactOpts, permit, owner, witness, signature)
 }
